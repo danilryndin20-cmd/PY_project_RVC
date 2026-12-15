@@ -1,0 +1,92 @@
+# Настройки системы мониторинга ПРАЙМ.
+#
+# Здесь всё, что не секрет: даты, пороги, пути. Пароль от базы и токен бота
+# живут в .env (см. .env.example) и в этот файл не попадают.
+
+[database]
+# Схема с данными ПРАЙМ в учебной PostgreSQL.
+schema = "prime"
+# Сервер обрывает запросы дольше 2 минут; наш предел чуть меньше.
+statement_timeout_s = 110
+
+[storage]
+# Локальное хранилище: SQLite. Папка data/ закрыта в .gitignore.
+db_path = "data/prime.sqlite"        # env: PRIME_DB_PATH
+reports_dir = "reports"
+log_file = "logs/prime.log"
+
+[history]
+# Первый день истории в базе и последняя дата отчёта (отчёт за 31.08 описывает 30.08).
+first_day = "2025-01-06"
+last_report_date = "2026-08-31"
+# С какой даты отчёта начинает replay, если он ещё ни разу не запускался.
+replay_start = "2026-08-17"          # env: PRIME_REPLAY_START
+# Сколько дней истории до анализируемого дня держать в расчёте:
+# 4 недели базы для порогов + запас на поиск начала инцидента.
+lookback_days = 70
+
+[external]
+enabled = true                       # env: PRIME_OFFLINE=1 выключает
+currencies = ["USD", "CNY"]
+moex_index = "IMOEX"
+
+[checks]
+# Объём дня относительно медианы того же дня недели за 4 предыдущие недели.
+volume_fail_ratio = 0.70             # меньше 70 % обычного — неполная выгрузка
+volume_warn_ratio = 1.50             # больше 150 % — подозрительный всплеск строк
+# Сессии, которые закончились раньше, чем начались: фон ~0,2 % в день.
+bad_sessions_warn_share = 0.01
+# Повторные списания (та же подписка и сумма, меньше часа): фон ~10 в день.
+duplicates_min = 25
+duplicates_factor = 3.0
+
+[anomalies]
+# Ожидаемое значение — медиана того же дня недели за baseline_weeks недель,
+# разброс — MAD за те же дни. Граница: медиана ± max(k·1,4826·MAD, min_rel·медиана, min_abs).
+baseline_weeks = 4
+# Инцидент закрыт, если правило не срабатывало столько дней подряд.
+close_after_days = 3
+
+[[anomalies.rules]]
+name = "cancellations_spike"
+title = "Рост отмен подписок"
+metric = "subs_ended"
+direction = "up"
+k = 6.0
+min_rel = 0.5
+min_abs = 50
+hint = "условия и выплаты партнёров канала, массовое расторжение договора, сбой списаний"
+
+[[anomalies.rules]]
+name = "revenue_shift"
+title = "Выручка вне обычного диапазона"
+metric = "revenue"
+direction = "both"
+k = 6.0
+min_rel = 0.12
+min_abs = 0
+hint = "изменение тарифов, отток подписчиков, сбои платёжного шлюза"
+
+[[anomalies.rules]]
+name = "failed_share_spike"
+title = "Рост доли неуспешных платежей"
+metric = "failed_share"
+direction = "up"
+k = 6.0
+min_rel = 0.40
+min_abs = 0.01
+hint = "работу платёжного провайдера и банков-эмитентов, способ оплаты с наибольшим ростом отказов"
+
+[[anomalies.rules]]
+name = "new_subs_shift"
+title = "Новые подписки вне обычного диапазона"
+metric = "subs_started"
+direction = "both"
+k = 6.0
+min_rel = 0.30
+min_abs = 30
+hint = "маркетинговые кампании и бюджеты каналов, работу формы оформления"
+
+[telegram]
+# Номер чата (у групп отрицательный). Не секрет, но удобнее задать в .env.
+chat_id = ""                         # env: TELEGRAM_CHAT_ID
