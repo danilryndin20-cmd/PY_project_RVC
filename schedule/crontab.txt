@@ -1,0 +1,8 @@
+# cron (macOS / Linux / сервер). Открыть редактор: crontab -e
+# Полный путь к uv подскажет `which uv`; время — по часовому поясу машины (на серверах обычно UTC).
+
+# Раз в сутки в 09:00
+0 9 * * * cd /home/prime/prime-monitor && /home/prime/.local/bin/uv run prime replay >> logs/scheduler.log 2>&1
+
+# Раз в минуту — для демонстрации недели учебного времени за несколько минут
+# * * * * * cd /home/prime/prime-monitor && /home/prime/.local/bin/uv run prime replay >> logs/scheduler.log 2>&1
