@@ -34,6 +34,7 @@ $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatt
     -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew ` #MultipleInstances IgnoreNew	Не запускать второй экземпляр задачи одновременно
     -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 
+#Регистрация задачи в Windows
 Register-ScheduledTask -TaskName "prime-replay" -Action $action -Trigger $trigger -Settings $settings `
     -Description "ПРАЙМ: replay следующего дня учебной истории" -Force | Out-Null
 
