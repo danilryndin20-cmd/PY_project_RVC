@@ -19,9 +19,9 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
-
+#Дневные бизнес-показатели
 SCHEMA = """
-create table if not exists daily_facts ( #Дневные бизнес-показатели
+create table if not exists daily_facts ( 
     day               text primary key,
     payments_total    integer not null,
     payments_ok       integer not null,
@@ -42,7 +42,7 @@ create table if not exists daily_facts ( #Дневные бизнес-показ
     tickets           integer not null,
     loaded_at         text not null
 );
-create table if not exists daily_channel ( #Показатели по каналам
+create table if not exists daily_channel ( 
     day          text not null,
     channel      text not null,
     payments_ok  integer not null,
@@ -52,7 +52,7 @@ create table if not exists daily_channel ( #Показатели по канал
     active_end   integer not null,
     primary key (day, channel)
 );
-create table if not exists tariffs (#История тарифов
+create table if not exists tariffs (
     tariff_id   integer not null,
     tariff_name text,
     monthly_fee real,
@@ -60,26 +60,26 @@ create table if not exists tariffs (#История тарифов
     valid_to    text not null,
     primary key (tariff_id, valid_from)
 );
-create table if not exists fx_rates ( #Курсы валют
+create table if not exists fx_rates ( 
     on_date  text not null,
     currency text not null,
     cbr_date text not null,
     rate     real not null,
     primary key (on_date, currency)
 );
-create table if not exists index_history (#Индекс Мосбиржи
+create table if not exists index_history (
     ticker     text not null,
     trade_date text not null,
     close      real not null,
     primary key (ticker, trade_date)
 );
-create table if not exists fetch_log ( #История загрузки данных
+create table if not exists fetch_log ( 
     source     text not null,
     day        text not null,
     fetched_at text not null,
     primary key (source, day)
 );
-create table if not exists reports ( #Готовые текстовые отчёты
+create table if not exists reports (
     report_date  text primary key,
     day          text not null,
     mode         text not null,
@@ -87,7 +87,7 @@ create table if not exists reports ( #Готовые текстовые отчё
     text         text not null,
     created_at   text not null
 );
-create table if not exists report_metrics (#Рассчитанные метрики
+create table if not exists report_metrics (
     report_date text not null,
     period      text not null,
     metric      text not null,
@@ -96,7 +96,7 @@ create table if not exists report_metrics (#Рассчитанные метри�
     reliable    integer not null,
     primary key (report_date, period, metric)
 );
-create table if not exists report_checks (#Проверки качества данных
+create table if not exists report_checks (
     report_date text not null,
     check_name  text not null,
     title       text not null,
@@ -106,7 +106,7 @@ create table if not exists report_checks (#Проверки качества д�
     message     text,
     primary key (report_date, check_name)
 );
-create table if not exists report_factors (#Факторный анализ
+create table if not exists report_factors (
     report_date text not null,
     model       text not null,
     position    integer not null,
@@ -114,7 +114,7 @@ create table if not exists report_factors (#Факторный анализ
     value       real not null,
     primary key (report_date, model, position)
 );
-create table if not exists report_anomalies (#Обнаруженные аномалии
+create table if not exists report_anomalies (
     report_date    text not null,
     rule           text not null,
     title          text not null,
@@ -130,7 +130,7 @@ create table if not exists report_anomalies (#Обнаруженные аном�
     message        text,
     primary key (report_date, rule)
 );
-create table if not exists report_external (#Внешние показатели в отчёте
+create table if not exists report_external (
     report_date text not null,
     item        text not null,
     value       real,
@@ -138,7 +138,7 @@ create table if not exists report_external (#Внешние показатели
     note        text,
     primary key (report_date, item)
 );
-create table if not exists outbox ( #Очередь сообщений Telegram
+create table if not exists outbox (
     key         text primary key,
     report_date text not null,
     kind        text not null,
@@ -149,7 +149,7 @@ create table if not exists outbox ( #Очередь сообщений Telegram
     sent_at     text,
     error       text
 );
-create table if not exists runs ( #История запусков программы
+create table if not exists runs ( 
     run_id      integer primary key autoincrement,
     command     text not null,
     report_date text,
@@ -158,7 +158,7 @@ create table if not exists runs ( #История запусков програ�
     status      text not null,
     error       text
 );
-create table if not exists state ( #Состояние системы и replay
+create table if not exists state ( 
     key   text primary key,
     value text not null
 );
