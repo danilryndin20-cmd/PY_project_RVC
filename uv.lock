@@ -1666,8 +1666,7 @@ name = "prime-monitor"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "ipykernel" },
-    { name = "jupyterlab" },
+    { name = "altair" },
     { name = "matplotlib" },
     { name = "pandas" },
     { name = "psycopg", extra = ["binary"] },
@@ -1679,14 +1678,17 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "nbstripout" },
     { name = "pytest" },
+]
+notebooks = [
+    { name = "ipykernel" },
+    { name = "jupyterlab" },
+    { name = "nbstripout" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "ipykernel", specifier = ">=7.0" },
-    { name = "jupyterlab", specifier = ">=4.4" },
+    { name = "altair", specifier = ">=5.5" },
     { name = "matplotlib", specifier = ">=3.10" },
     { name = "pandas", specifier = ">=3.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
@@ -1697,9 +1699,11 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [
+dev = [{ name = "pytest", specifier = ">=9.2.0" }]
+notebooks = [
+    { name = "ipykernel", specifier = ">=7.0" },
+    { name = "jupyterlab", specifier = ">=4.4" },
     { name = "nbstripout", specifier = ">=0.8" },
-    { name = "pytest", specifier = ">=9.2.0" },
 ]
 
 [[package]]

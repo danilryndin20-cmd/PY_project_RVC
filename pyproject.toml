@@ -4,8 +4,7 @@ version = "0.1.0"
 description = "Система мониторинга подписки ПРАЙМ — учебный проект"
 requires-python = ">=3.12"
 dependencies = [
-    "ipykernel>=7.0",
-    "jupyterlab>=4.4",
+    "altair>=5.5",  # dashboard/app.py импортирует напрямую; раньше приходил только через streamlit
     "matplotlib>=3.10",
     "pandas>=3.0",
     "psycopg[binary]>=3.2",
@@ -20,8 +19,13 @@ prime = "prime.cli:main"
 
 [dependency-groups]
 dev = [
-    "nbstripout>=0.8",
     "pytest>=9.2.0",
+]
+# Ноутбуки исследований не нужны для работы системы: uv sync --group notebooks
+notebooks = [
+    "ipykernel>=7.0",
+    "jupyterlab>=4.4",
+    "nbstripout>=0.8",
 ]
 
 [build-system]
