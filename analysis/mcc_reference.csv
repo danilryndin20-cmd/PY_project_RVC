@@ -1,0 +1,18 @@
+mcc,iso18245,visa,mastercard,iso_range,description
+1234,0,0,0,Reserved,
+4111,1,1,1,Transportation,"Local and suburban commuter passenger transportation, including ferries"
+4242,0,0,0,Transportation,
+4814,1,1,1,Utilities,"Telecommunication services, including local and long distance calls, credit card calls, calls through use of magnetic stripe reading telephones and faxes"
+5411,1,1,1,Retail outlets,Groceries and supermarkets
+5541,1,1,1,Retail outlets,Service stations (with or without ancillary services)
+5691,1,1,1,Clothing outlets,Men's and women's clothing shops
+5735,1,1,1,Miscellaneous outlets,Record shops
+5812,1,1,1,Miscellaneous outlets,Eating places and restaurants
+5912,1,1,1,Miscellaneous outlets,Drug stores and pharmacies
+5999,1,1,1,Miscellaneous outlets,Miscellaneous and speciality retail outlets
+6011,1,1,1,Service providers,Financial institutions -- automated cash disbursements
+7512,1,1,1,Business services,Automobile rentals
+7841,1,1,1,Amusement and entertainment,Video tape rentals
+7995,1,1,1,Amusement and entertainment,"Betting, including lottery tickets, casino gaming chips, off-track betting and wagers at race tracks"
+8888,0,0,0,Professional services and membership organizations,
+9999,0,0,0,Other,

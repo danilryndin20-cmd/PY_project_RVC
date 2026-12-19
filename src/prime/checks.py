@@ -5,7 +5,7 @@
 метрики дня помечаются недостоверными, а руководитель получает предупреждение
 о данных, а не «выручка упала до нуля».
 
-Шесть проверок:
+Семь проверок:
 
 | имя        | что контролирует                                              | при ошибке |
 |------------|---------------------------------------------------------------|------------|
@@ -14,8 +14,10 @@
 | validity   | суммы > 0, известные статусы, платёж ссылается на подписку,   | fail — платежи некорректны; warn — много сессий с концом раньше начала |
 |            | сессии не заканчиваются раньше начала                         | |
 | reconcile  | сумма по каналам сходится с итогом (нет двойного счёта        | fail — разрез по каналам недостоверен |
-|            | и потерянных строк при соединении)                            | |
-| duplicates | повторные списания: та же подписка и сумма меньше чем за час  | warn — отдельное предупреждение |
+|            | и потерянных строк при соединении); итоги считаются в базе    | |
+|            | отдельными запросами без соединений                          | |
+| duplicates | повторные списания: та же подписка и сумма, меньше 20 минут   | warn — отдельное предупреждение |
+| mcc        | код категории из списка проекта; пустой код — отдельно         | warn — проверить разметку операций |
 | tariffs    | интервалы цен тарифа не пересекаются на этот день              | warn — join платежей с ценой задвоил бы выручку |
 """
 
@@ -24,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 from statistics import median
+from math import isnan
 
 from prime.window import Window
 
@@ -83,7 +86,8 @@ def check_calendar(w: Window, day: date) -> Check:
             "calendar", title, WARN, f"пропуски в неделе: {days}", "все 7 дней",
             f"В недельном окне нет данных за {days}: недельные сравнения и факторный анализ недостоверны.",
         )
-    return Check("calendar", title, OK, "7 из 7 дней", "все 7 дней")
+    available = sum(w.has(d) for d in w.week(day))
+    return Check("calendar", title, OK, f"{available} из {available} доступных дней", "все дни с начала окна")
 
 
 def check_volume(w: Window, day: date) -> Check:
@@ -141,7 +145,9 @@ def check_reconcile(w: Window, day: date) -> Check:
         return Check("reconcile", title, SKIP)
     ch = w.channel_day(day)
     problems = []
-    for col in ("revenue_kop", "payments_ok", "active_end"):
+    # Итоги дня получены в базе отдельными запросами без соединения с clients (source.Q_*_TOTAL),
+    # поэтому совпадение с суммой каналов действительно проверяет соединение, а не само себя.
+    for col in ("revenue_kop", "payments_ok", "subs_started", "subs_ended", "active_end"):
         total = int(w.value(col, day))
         by_channel = int(ch[col].sum()) if not ch.empty else 0
         if total != by_channel:
@@ -195,7 +201,26 @@ def check_tariffs(w: Window, day: date) -> Check:
 # Известная проблема справочника, на наши расчёты не влияет (выручка берётся из payments.amount,
 # платежи с ценами мы не соединяем): показываем в сводке и на дашборде, отдельной тревоги не шлём —
 # иначе обычный день весной 2026 года выглядел бы как день с предупреждением.
-INFO_ONLY = {"tariffs"}
+INFO_ONLY = {"tariffs", "mcc"}
+
+
+def check_mcc(w: Window, day: date) -> Check:
+    title = "Коды категорий торговых точек"
+    if not w.has(day) or not w.value("tx_count", day):
+        return Check("mcc", title, SKIP, message="Нет транзакций за день")
+    unknown = w.value("unknown_mcc", day)
+    if isnan(unknown):
+        return Check("mcc", title, SKIP, message="В кэше нет результата проверки MCC")
+    total = int(w.value("tx_count", day))
+    empty = w.value("null_mcc", day) if "null_mcc" in w.facts.columns else float("nan")
+    if isnan(empty):
+        # Кэш до разделения: в одном счётчике и пустые, и неизвестные коды. Уточнит report --refresh.
+        bad, detail = unknown, "неизвестный или пустой код, не разделены в старом кэше"
+    else:
+        bad, detail = unknown + empty, f"неизвестный код: {int(unknown)}, пустой: {int(empty)}"
+    value = f"{int(bad)} из {total} ({bad / total:.2%}; {detail})".replace(".", ",")
+    return Check("mcc", title, WARN if bad else OK, value, "0 неизвестных и пустых MCC",
+                 "Проверить коды перед анализом по категориям" if bad else "")
 
 # Как назвать проблему в предупреждении и что проверить.
 PROBLEMS = {
@@ -204,10 +229,11 @@ PROBLEMS = {
     "validity": ("некорректные значения", "платежи с нулевой суммой, неизвестным статусом или без подписки"),
     "reconcile": ("разрез по каналам не сходится с итогом", "соединение платежей с подписками и клиентами"),
     "duplicates": ("всплеск повторных списаний", "платёжный шлюз и возвраты клиентам, заплатившим дважды"),
+    "mcc": ("неизвестные MCC", "сверить категории транзакций со справочником"),
     "tariffs": ("пересечение цен в справочнике тарифов", "справочник tariffs у владельца данных; до исправления не соединять платежи с ценами"),
 }
 
-CHECKS = [check_calendar, check_volume, check_validity, check_reconcile, check_duplicates, check_tariffs]
+CHECKS = [check_calendar, check_volume, check_validity, check_reconcile, check_duplicates, check_tariffs, check_mcc]
 BY_NAME = {f.__name__.removeprefix("check_"): f for f in CHECKS}
 
 
@@ -220,4 +246,5 @@ def day_is_reliable(w: Window, day: date) -> bool:
 
 
 def week_is_reliable(w: Window, day: date) -> bool:
-    return all(w.reliable(d) for d in w.week(day))
+    # Каскад сравнивает две недели. Пропуски в базе сравнения тоже искажают результат.
+    return all(w.reliable(day - timedelta(days=i)) for i in range(14))

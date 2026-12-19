@@ -25,6 +25,8 @@ import pandas as pd
 from sqlalchemy import Engine, text
 
 from prime.config import Settings
+from prime.source import read_facts
+from prime.window import new_cancellations
 from prime.source import bounds
 
 log = logging.getLogger(__name__)
@@ -49,6 +51,14 @@ where status = 'success' and paid_at >= :start and paid_at < :end
 """
 
 Q_CLIENT_DUPLICATES = "select count(*) - count(distinct client_id) as duplicates from {s}.clients"
+
+# Отток недели по С5 прямо по подпискам: база на начало недели и её отмены до конца недели.
+# В отчёте то же получается из дневных итогов и срока жизни отмен — другой путь.
+Q_COHORT = """
+select count(*) filter (where started_at < :start and (ended_at is null or ended_at >= :start)) as base,
+       count(*) filter (where started_at < :start and ended_at >= :start and ended_at < :end)   as cohort_ended
+from {s}.subscriptions
+"""
 
 
 @dataclass
@@ -84,12 +94,13 @@ def verify_day(engine: Engine, conn: sqlite3.Connection, settings: Settings, rep
         raise RuntimeError(f"День {day} ещё не загружен: сначала prime report --date {report_date}")
     s = settings.schema
     start, end = bounds(day, day)
-    week_start, _ = bounds(day - timedelta(days=6), day)
+    week_start, _ = bounds(max(settings.first_day, day - timedelta(days=6)), day)
     with engine.connect() as db:
         raw = pd.read_sql(text(Q_RAW_PAYMENTS.format(s=s)), db, params={"start": start, "end": end})
         subs = db.execute(text(Q_SUBSCRIPTIONS.format(s=s)), {"start": start, "end": end}).mappings().one()
         week = db.execute(text(Q_WEEK_REVENUE.format(s=s)), {"start": week_start, "end": end}).scalar_one()
         dup_clients = db.execute(text(Q_CLIENT_DUPLICATES.format(s=s))).scalar_one()
+        cohort = db.execute(text(Q_COHORT.format(s=s)), {"start": week_start, "end": end}).mappings().one()
 
     # День UTC отбираем в Python, а не в SQL.
     paid = pd.to_datetime(raw["paid_at"], utc=True)
@@ -108,8 +119,20 @@ def verify_day(engine: Engine, conn: sqlite3.Connection, settings: Settings, rep
         Line("Активные по каналам = итог", ours["channel_active"] or 0, ours["active_end"]),
         Line("Дублей client_id в clients", 0, dup_clients),
     ]
-    if ours["week_days"] < 7:
-        lines.append(Line("Дней недели в хранилище", ours["week_days"], 7))
+    # Отток по С5 — только для полной недели с загруженной базой и сроком жизни отмен.
+    week = [day - timedelta(days=i) for i in range(6, -1, -1)]
+    facts = read_facts(conn, week[0] - timedelta(days=1), day)
+    new = new_cancellations(facts, week) if week[0] > settings.first_day else float("nan")
+    base = facts.at[week[0] - timedelta(days=1), "active_end"]
+    if new == new and base == base:
+        lines += [Line("База на начало недели (С5)", base, cohort["base"]),
+                  Line("Отмены из базы за неделю (С5)", facts.loc[week, "subs_ended"].sum() - new,
+                       cohort["cohort_ended"])]
+    else:
+        log.info("verify: отток по С5 не сверяется — нет базы или срока жизни отмен в кэше")
+    expected_days = min(7, (day - settings.first_day).days + 1)
+    if ours["week_days"] != expected_days:
+        lines.append(Line("Дней недели в хранилище", ours["week_days"], expected_days))
     return lines
 
 
