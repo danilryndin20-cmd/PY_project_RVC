@@ -1,17 +1,17 @@
 """Поиск аномалий и инциденты.
 
-Ожидаемое значение - медиана того же дня недели за `baseline_weeks` прошлых недель
-(только дни, прошедшие проверки качества). Разброс - MAD за те же дни, умноженный
+Ожидаемое значение — медиана того же дня недели за `baseline_weeks` прошлых недель
+(только дни, прошедшие проверки качества). Разброс — MAD за те же дни, умноженный
 на 1,4826, чтобы для нормального шума он был сопоставим со стандартным отклонением.
 
     граница = медиана ± max(k · 1,4826 · MAD, min_rel · медиана, min_abs)
 
-Три слагаемых в max: k·MAD - «необычно для этого показателя», min_rel - «заметно для бизнеса»
-(иначе при очень ровном ряде тревожили бы копеечные колебания), min_abs - защита от
+Три слагаемых в max: k·MAD — «необычно для этого показателя», min_rel — «заметно для бизнеса»
+(иначе при очень ровном ряде тревожили бы копеечные колебания), min_abs — защита от
 малых чисел. Пороги подобраны прогоном backfill по всей истории (см. README).
 
-Повторы. Инцидент - это подряд идущие дни, в которые правило срабатывает; он закрыт,
-если правило молчит `close_after_days` дней подряд. Ключ инцидента - (правило, день начала),
+Повторы. Инцидент — это подряд идущие дни, в которые правило срабатывает; он закрыт,
+если правило молчит `close_after_days` дней подряд. Ключ инцидента — (правило, день начала),
 он вычисляется из истории детерминированно, поэтому одинаков при любом порядке запусков.
 Сообщение по ключу уходит один раз: повторный отчёт за тот же или следующий день его не дублирует.
 """
@@ -82,8 +82,8 @@ def evaluate(w: Window, rule: Rule, day: date) -> Evaluation:
 def incident_start(w: Window, fires: Callable[[date], bool], day: date, skip: Callable[[date], bool]) -> date:
     """День начала инцидента, который продолжается в `day` (правило в `day` сработало).
 
-    Идем назад, пока правило срабатывает; дни, по которым судить нельзя (`skip`),
-    перешагиваем; `close_after_days` спокойных дней подряд - инцидент начался позже.
+    Идём назад, пока правило срабатывает; дни, по которым судить нельзя (`skip`),
+    перешагиваем; `close_after_days` спокойных дней подряд — инцидент начался позже.
     """
     close_after = w.settings.close_after_days
     limit = w.first + timedelta(days=7 * w.settings.baseline_weeks)
@@ -158,7 +158,7 @@ def _explain_channels(w: Window, ev: Evaluation, column: str) -> str:
     if not rows or total == 0:
         return ""
     sign = 1 if total > 0 else -1
-    contributing = sorted((r for r in rows if r[3] * sign > 0), key=lambda r: -abs(r[3]))
+    contributing = sorted((r for r in rows if r[3] * sign > 0), key=lambda r: (-abs(r[3]), r[0]))
     # Показываем каналы с заметным вкладом (от 5 %), но хотя бы один.
     contributing = [r for i, r in enumerate(contributing) if i == 0 or r[3] / total >= 0.05]
     parts = []
@@ -168,11 +168,58 @@ def _explain_channels(w: Window, ev: Evaluation, column: str) -> str:
     return "; ".join(parts) + "."
 
 
+def _price_changes(w: Window) -> list[str]:
+    """Цены из справочника, вступившие в силу между днём сравнения (D−7) и анализируемым днём."""
+    t = w.tariffs
+    if t is None or t.empty:
+        return []
+    new = t[(t["valid_from"] > w.day - timedelta(days=7)) & (t["valid_from"] <= w.day)]
+    return [f"{row.tariff_name} {row.monthly_fee:.0f} ₽ с {_day(row.valid_from)}"
+            for row in new.sort_values(["valid_from", "tariff_id"]).itertuples()]
+
+
+def _explain_price(w: Window) -> list[str]:
+    """Средний платёж меняется и от цен, и от состава тарифов (Проект 1): цену подтверждаем справочником."""
+    changes = _price_changes(w)
+    if changes:
+        return ["<b>Главный фактор</b> — средний платёж. В справочнике тарифов за эту неделю вступили "
+                f"новые цены: {esc('; '.join(changes))}.",
+                "Часть изменения может дать и состав тарифов: сравните доли тарифов в платежах."]
+    return ["<b>Главный фактор</b> — средний платёж. Цены в справочнике тарифов за неделю не менялись: "
+            "средний платёж мог сдвинуться из-за состава тарифов (доли дорогого тарифа) или скидок. "
+            "Сравните доли тарифов в платежах."]
+
+
+def _ended_share(w: Window, day: date) -> float:
+    """Все отмены дня (вход правила) относительно активных на начало дня."""
+    active = w.value("active_end", day - timedelta(days=1))
+    return w.value("subs_ended", day) / active if active and active == active else float("nan")
+
+
+def _explain_base(w: Window, ev: Evaluation) -> list[str]:
+    """Рост числа отмен сравниваем с размером базы (разбор ревью, шаг 3).
+
+    Берём все отмены — ту же величину, что проверяет правило. Отток по С5 (без отмен подписок,
+    оформленных в тот же день) — в сводке за неделю.
+    """
+    share = _ended_share(w, ev.day)
+    if share != share:
+        return []
+    base = [_ended_share(w, d) for d in (ev.day - timedelta(days=7 * i)
+                                         for i in range(1, w.settings.baseline_weeks + 1))
+            if w.has(d) and w.reliable(d)]
+    base = [v for v in base if v == v]
+    usual = f" (обычно ~{_pct(median(base), 2, sign=False)})" if base else ""
+    active = w.value("active_end", ev.day - timedelta(days=1))
+    return [f"<b>Относительно базы:</b> отмены за день — {_pct(share, 2, sign=False)} "
+            f"от {_n(active)} активных на начало дня{usual}."]
+
+
 def _explain_revenue(w: Window, ev: Evaluation, ctx: ExternalContext) -> list[str]:
     """Строки объяснения тревоги о выручке (уже в HTML)."""
     wf = day_pq(w)
     lines = []
-    if wf.base:
+    if wf.base and w.reliable(w.day - timedelta(days=7)):
         q = dict(wf.steps)
         driver, _ = main_driver(wf)
         lines.append(
@@ -180,9 +227,9 @@ def _explain_revenue(w: Window, ev: Evaluation, ctx: ExternalContext) -> list[st
             f"число платежей {_rub(q['Число платежей'])}, средний платёж {_rub(q['Средний платёж'])}"
         )
         if driver == "Средний платёж":
-            lines.append("<b>Главный фактор</b> — средний платёж: похоже на изменение цен тарифов.")
+            lines += _explain_price(w)
         else:
-            lines.append("<b>Главный фактор</b> — число платежей: похоже на отток или сбой платёжного шлюза.")
+            lines.append("<b>Главный фактор</b> — число платежей: проверьте отмены подписок и долю неуспешных платежей.")
     # Связь с открытым инцидентом по отменам за последние две недели.
     rule = next((r for r in w.settings.rules if r.metric == "subs_ended"), None)
     if rule:
@@ -227,6 +274,8 @@ def business_alert_text(w: Window, ev: Evaluation, start: date, ctx: ExternalCon
         explanation = _explain_channels(w, ev, rule.metric)
         if explanation:
             lines.append(f"<b>С чем связано:</b> {esc(explanation)}")
+        if rule.metric == "subs_ended":
+            lines += _explain_base(w, ev)
     elif rule.metric == "revenue":
         lines += _explain_revenue(w, ev, ctx)
     lines.append(f"<b>Что проверить:</b> {esc(rule.hint)}.")
