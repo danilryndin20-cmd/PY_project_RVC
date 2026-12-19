@@ -1,8 +1,14 @@
 # Ноутбуки коммитятся без выводов: картинки и таблицы раздувают файл
 # и делают diff нечитаемым. Фильтр включается один раз командой
 #
-#     uv run nbstripout --install
+#     uv run --group notebooks nbstripout --install
 #
 # Пока фильтр не включён, эти строки просто ничего не делают.
 *.ipynb filter=nbstripout
 *.ipynb diff=ipynb
+
+
+# Скрипты и юниты для Linux-сервера: всегда LF, иначе bash и systemd спотыкаются о \r.
+*.sh text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
