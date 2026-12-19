@@ -2,13 +2,16 @@
 
 Запуск: uv run prime dashboard  (или uv run streamlit run dashboard/app.py)
 
-Дашборд читает только локальное хранилище data/prime.sqlite — то, что уже загрузили
+Фильтры читают локальное хранилище data/prime.sqlite — то, что уже загрузили
 и посчитали report / replay / backfill. В учебную базу при переключении фильтров он не ходит.
 """
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
+import sys
 from datetime import date, timedelta
 
 import altair as alt
@@ -16,6 +19,7 @@ import pandas as pd
 import streamlit as st
 
 from prime.charts import DOWN, LINE, waterfall_figure
+from prime.checks import CALENDAR_SOURCES
 from prime.config import load_settings
 from prime.factor import Waterfall
 from prime.metrics import BY_NAME
@@ -27,18 +31,77 @@ settings = load_settings()
 
 
 @st.cache_resource
-def connection() -> sqlite3.Connection:
+def connection(path: str) -> sqlite3.Connection:
     # Только чтение: дашборд ничего не меняет в хранилище.
-    uri = settings.db_path.resolve().as_uri() + "?mode=ro"
+    uri = path + "?mode=ro"
     return sqlite3.connect(uri, uri=True, check_same_thread=False)
 
 
 def query(sql: str, params: tuple = ()) -> pd.DataFrame:
-    return pd.read_sql_query(sql, connection(), params=params)
+    return pd.read_sql_query(sql, connection(settings.db_path.resolve().as_uri()), params=params)
 
 
-if not settings.db_path.exists():
-    st.error("Локальное хранилище пустое. Сначала запустите `uv run prime report --date …` или `prime backfill`.")
+def store_ready() -> bool:
+    """Есть ли в файле таблицы хранилища. Пустой или чужой файл — не ошибка, а «ещё не считали»."""
+    if not settings.db_path.exists():
+        return False
+    names = set(query("select name from sqlite_master where type = 'table'")["name"])
+    return {"daily_facts", "reports", "report_metrics"} <= names
+
+
+def columns(table: str) -> set[str]:
+    return set(query(f"pragma table_info({table})")["name"])
+
+
+TIMEOUT_MIN = 15  # отчёт за дату считается секунды–минуты; дольше — зависла база или сеть
+# Коды выхода prime (см. prime/cli.py). stderr пользователю не показываем: там могут быть адреса и параметры соединения.
+EXIT_MESSAGES = {
+    1: "Расчёт завершился ошибкой. Подробности — в журнале logs/prime.log (команда prime status покажет запуск).",
+    2: "Дата вне учебной истории или параметры запуска неверны. Выберите другую дату.",
+}
+
+
+with st.sidebar.form("calculate"):
+    st.header("Новый расчёт")
+    target = st.date_input("Дата отчёта", value=settings.last_report_date,
+                           min_value=settings.first_day + timedelta(days=1),
+                           max_value=settings.last_report_date, format="DD.MM.YYYY")
+    st.caption("Отчёт охватывает предыдущий день и неделю по UTC. "
+               "Пересчёт заменит сохранённую сводку за эту дату. Рассылки не будет.")
+    market = st.checkbox("Добавить ЦБ и Мосбиржу", value=True)
+    calculate = st.form_submit_button("Рассчитать и открыть", type="primary")
+
+if calculate:
+    command = [sys.executable, "-c", "from prime.cli import main; main()",
+               "report", "--date", target.isoformat(), "--no-send"]
+    if not market:
+        command.append("--no-external")
+    # Отдельный процесс использует тот же журнал и транзакции, что и CLI.
+    env = {**os.environ, "PRIME_RUN_SOURCE": "dashboard"}  # в журнале запусков видно, откуда расчёт
+    with st.spinner(f"Считаем отчёт на {target:%d.%m.%Y}…"):
+        try:
+            result = subprocess.run(command, cwd=settings.root, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, env=env, timeout=TIMEOUT_MIN * 60)
+        except subprocess.TimeoutExpired:
+            result = None
+    if result is None:
+        st.error(f"Расчёт не завершился за {TIMEOUT_MIN} мин и остановлен. "
+                 "Проверьте доступ к учебной базе; подробности — в logs/prime.log.")
+        st.stop()
+    if result.returncode == 3:
+        # Сводка сохранена, но файл отчёта не записался: следующий запуск его восстановит.
+        st.warning("Отчёт сохранён в хранилище, но файл в reports/ записать не удалось. "
+                   "Следующий запуск восстановит его; подробности — в logs/prime.log.")
+    elif result.returncode:
+        st.error(EXIT_MESSAGES.get(result.returncode, EXIT_MESSAGES[1]))
+        st.stop()
+    st.session_state["saved_date"] = target.isoformat()
+    st.session_state.pop("period", None)
+    if not result.returncode:
+        st.success(f"Отчёт на {target:%d.%m.%Y} сохранён без отправки в Telegram.")
+
+if not store_ready():
+    st.info("Хранилище пока пустое. Выберите дату в боковой панели и нажмите «Рассчитать и открыть».")
     st.stop()
 
 facts = query("select * from daily_facts order by day")
@@ -54,11 +117,18 @@ st.title("📊 ПРАЙМ · мониторинг подписки")
 with st.sidebar:
     st.header("Период")
     lo, hi = facts["day"].min(), facts["day"].max()
-    default_lo = max(lo, hi - timedelta(days=90))
-    period = st.date_input("Дни (UTC)", value=(default_lo, hi), min_value=lo, max_value=hi)
+    selected = st.session_state.get("saved_date")
+    focus = date.fromisoformat(selected) - timedelta(days=1) if selected else hi
+    focus = max(lo, min(hi, focus))
+    default_lo = max(lo, focus - timedelta(days=90))
+    period = st.date_input("Дни (UTC)", value=(default_lo, focus), min_value=lo, max_value=hi, key="period")
     start, end = (period if isinstance(period, tuple) and len(period) == 2 else (default_lo, hi))
     report_dates = list(reports["report_date"]) if not reports.empty else []
-    chosen = st.selectbox("Дата отчёта", report_dates[::-1]) if report_dates else None
+    def reset_period():
+        st.session_state.pop("period", None)
+
+    chosen = st.selectbox("Сохранённый отчёт", report_dates[::-1], key="saved_date",
+                          on_change=reset_period) if report_dates else None
     st.caption(f"Хранилище: {settings.db_path.name} · загружено дней: {len(facts)} · отчётов: {len(reports)}")
 
 # ------------------------------------------------------- главное за дату отчёта
@@ -67,6 +137,10 @@ if chosen:
                (chosen,)).set_index("metric")
     day_label = (date.fromisoformat(chosen) - timedelta(days=1)).strftime("%d.%m.%Y")
     st.subheader(f"Отчёт на {date.fromisoformat(chosen):%d.%m.%Y} · данные за {day_label}")
+    if "stale" in columns("reports") and query("select stale from reports where report_date = ?",
+                                               (chosen,))["stale"].sum():
+        st.warning("После этого отчёта уточнились исходные данные за дни его окна (report --refresh). "
+                   "Показатели ниже — как были рассчитаны тогда; для актуальных пересчитайте дату.")
     if not km.empty and km["reliable"].min() == 0:
         st.error("Данные за этот день не прошли проверки качества: показатели дня недостоверны.")
     elif not km.empty:
@@ -81,10 +155,22 @@ if chosen:
                 col.metric(BY_NAME[metric].title, fmt(metric, r["value"]), change,
                            delta_color="inverse" if metric in inverse else "normal")
         st.caption("Изменение — к тому же дню неделей раньше.")
+    weekly = query("select metric, value, prev_value, reliable from report_metrics "
+                   "where report_date=? and period='week'", (chosen,))
+    if not weekly.empty and weekly["reliable"].min() == 1:
+        with st.expander(f"Семь дней по {day_label} и предыдущая неделя"):
+            table = [{"Метрика": BY_NAME[r.metric].title, "За неделю": fmt(r.metric, r.value),
+                      "Предыдущая": fmt(r.metric, r.prev_value),
+                      "Изменение": delta(r.value, r.prev_value, BY_NAME[r.metric].unit)}
+                     for r in weekly.itertuples()]
+            st.dataframe(table, hide_index=True, width="stretch")
+    elif not weekly.empty:
+        st.warning("Сравнение недель недоступно. Для него нужны 14 полных дней с надёжными данными.")
     text = query("select text from reports where report_date = ?", (chosen,))
     if not text.empty:
-        with st.expander("Сводка, как она ушла в Telegram"):
+        with st.expander("Текст сводки"):
             st.code(text["text"].iloc[0], language=None)
+            st.download_button("Скачать сводку", text["text"].iloc[0], f"prime-{chosen}.txt", "text/plain")
 
 # ---------------------------------------------------------- динамика метрик
 st.subheader("Динамика метрик")
@@ -92,18 +178,27 @@ f = facts.set_index("day")
 m = daily_metrics(f)
 m = m[(m.index >= start) & (m.index <= end)]
 unreliable = set(query("select day from reports where reliable = 0")["day"])
-mask = pd.Series([d.isoformat() in unreliable for d in m.index], index=m.index)
+# В окне загрузки могут быть дни без отдельного отчёта. Не рисуем нули
+# в пропусках и не соединяем линией два раздельных интервала истории.
+m = m.reindex(pd.date_range(start, end).date)
+missing = f[list(CALENDAR_SOURCES)].reindex(m.index).fillna(0).eq(0).any(axis=1)
+mask = missing | pd.Series([d.isoformat() in unreliable for d in m.index], index=m.index)
+# Отток дня делится на базу конца предыдущего дня: если тот день недостоверен, база тоже.
+prev_days = [d - timedelta(days=1) for d in m.index]
+prev_gap = f[list(CALENDAR_SOURCES)].reindex(prev_days).fillna(0).eq(0).any(axis=1).tolist()
+prev_bad = [gap or d.isoformat() in unreliable for gap, d in zip(prev_gap, prev_days)]
 
 titles = {
     "revenue": "Выручка, ₽", "payments_ok": "Успешных платежей", "avg_payment": "Средний платёж, ₽",
     "failed_share": "Доля неуспешных платежей", "subs_started": "Новых подписок", "subs_ended": "Отмен подписок",
-    "active_end": "Активных подписок", "churn": "Отток за день",
+    "active_end": "Активных подписок", "churn": "Отток за день (из базы на начало дня, С5)",
 }
 rule_of = {r.metric: r for r in settings.rules}  # у каких метрик есть правило аномалий
 metric = st.selectbox("Метрика", list(titles), format_func=lambda k: titles[k]
                       + ("  · есть правило аномалий" if k in rule_of else ""))
 
-df = pd.DataFrame({"day": pd.to_datetime(m.index), "value": m[metric].where(~mask).values})
+hide = mask | pd.Series(prev_bad, index=m.index) if metric == "churn" else mask
+df = pd.DataFrame({"day": pd.to_datetime(m.index), "value": m[metric].where(~hide).values})
 if metric in rule_of:
     # Коридор «обычного» и срабатывания — из сохранённых результатов правила (report_anomalies).
     band = query("select day, lower, upper, fired from report_anomalies where rule = ? and day between ? and ?",
@@ -136,8 +231,8 @@ if metric in rule_of:
         x="day:T", y="value:Q",
         tooltip=[alt.Tooltip("day:T", title="тревога", format="%d.%m.%Y"),
                  alt.Tooltip("value:Q", title=titles[metric], format=y_format)]))
-st.altair_chart(alt.layer(*layers).properties(height=320), use_container_width=True)
-notes = ["Разрыв линии — день не прошёл проверки качества (показан пропуском, а не нулём)."]
+st.altair_chart(alt.layer(*layers).properties(height=320), width="stretch")
+notes = ["Разрыв линии означает пропуск или ошибку качества. Полные проверки доступны за дни с отчётом."]
 if metric in rule_of:
     notes.insert(0, "Голубой коридор — обычный диапазон правила (медиана того же дня недели за 4 недели ± порог), "
                     "красные точки — дни, когда правило сработало.")
@@ -176,9 +271,10 @@ if not ext.empty or not fx.empty:
     if not ext.empty:
         ext["day"] = pd.to_datetime(ext["day"])
         c1.markdown(f"**{settings.moex_index}, закрытие**")
-        c1.altair_chart(market_chart(ext, "close").encode(color=alt.value(LINE)), use_container_width=True)
+        c1.caption("Источник — [ПАО Московская Биржа](https://www.moex.com/ru/indices)")
+        c1.altair_chart(market_chart(ext, "close").encode(color=alt.value(LINE)), width="stretch")
     else:
-        c1.caption(f"{settings.moex_index}: за выбранный период нет данных — МосБиржа не ответила при загрузке.")
+        c1.caption(f"{settings.moex_index}: за выбранный период нет сохранённых данных.")
     if not fx.empty:
         fx["day"] = pd.to_datetime(fx["day"])
         # Каждая валюта — свой график со своей шкалой: на общей оси юань (~11 ₽) рядом с долларом (~80 ₽)
@@ -186,7 +282,7 @@ if not ext.empty or not fx.empty:
         for currency, part in fx.groupby("currency"):
             c2.markdown(f"**{currency}, ₽ (курс ЦБ)**")
             c2.altair_chart(market_chart(part, "rate", digits=2).encode(color=alt.value(LINE)).properties(height=90),
-                            use_container_width=True)
+                            width="stretch")
 
 # -------------------------------------------------------------- проверки
 st.subheader("Проверки качества данных")
@@ -196,7 +292,7 @@ if chosen:
     icon = {"ok": "✅", "warn": "⚠️", "fail": "⛔", "skip": "—"}
     checks["Статус"] = checks["Статус"].map(lambda s: f"{icon.get(s, '')} {s}")
     st.markdown(f"Отчёт на **{chosen}**")
-    st.dataframe(checks, hide_index=True, use_container_width=True)
+    st.dataframe(checks, hide_index=True, width="stretch")
 
 history = query("select report_date, check_name, status from report_checks where report_date between ? and ?",
                 ((start + timedelta(days=1)).isoformat(), (end + timedelta(days=1)).isoformat()))
@@ -207,7 +303,7 @@ if not history.empty:
         st.write("Нарушений нет.")
     else:
         st.dataframe(bad.pivot_table(index="report_date", columns="check_name", values="status", aggfunc="first")
-                     .fillna("").sort_index(ascending=False), use_container_width=True)
+                     .fillna("").sort_index(ascending=False), width="stretch")
 
 # ------------------------------------------------------------- аномалии
 st.subheader("История аномалий и инцидентов")
@@ -223,18 +319,20 @@ else:
                  .agg(первый_отчёт=("report_date", "min"), последний_отчёт=("report_date", "max"), дней=("report_date", "count"))
                  .reset_index().sort_values("incident_start", ascending=False))
     st.markdown(f"Инцидентов: **{len(incidents)}** (одно событие — одно сообщение в Telegram)")
-    st.dataframe(incidents, hide_index=True, use_container_width=True)
+    st.dataframe(incidents, hide_index=True, width="stretch")
     with st.expander("Все срабатывания по дням"):
-        st.dataframe(anom, hide_index=True, use_container_width=True)
+        st.dataframe(anom, hide_index=True, width="stretch")
 
 sent = query("select key, report_date, kind, status, sent_at, error from outbox order by created_at desc limit 50")
 with st.expander("Сообщения в Telegram (outbox)"):
-    st.dataframe(sent, hide_index=True, use_container_width=True)
+    st.dataframe(sent, hide_index=True, width="stretch")
 
 # ------------------------------------------------------------- каскад
 st.subheader("Факторный анализ выручки")
 if chosen:
     fr = query("select step, value from report_factors where report_date = ? and model = 'week_abc' order by position", (chosen,))
+    if fr.empty:
+        st.info("Нет факторного анализа за выбранную дату. Для сравнения нужны две полные недели.")
     if len(fr) >= 3:
         rows = list(fr.itertuples(index=False))
         rd = date.fromisoformat(chosen)
@@ -252,9 +350,9 @@ if chosen:
         ch = query("select step as Канал, value as 'Изменение, ₽' from report_factors "
                    "where report_date = ? and model = 'channel' order by position", (chosen,))
         c2.markdown("**Изменение выручки по каналам привлечения**")
-        c2.dataframe(ch, hide_index=True, use_container_width=True)
+        c2.dataframe(ch, hide_index=True, width="stretch")
 
 # ------------------------------------------------------------- запуски
 st.subheader("Журнал запусков")
 runs = query("select started_at, finished_at, command, report_date, status, error from runs order by run_id desc limit 100")
-st.dataframe(runs, hide_index=True, use_container_width=True)
+st.dataframe(runs, hide_index=True, width="stretch")

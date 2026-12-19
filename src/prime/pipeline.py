@@ -3,17 +3,23 @@
 Порядок записи — главное место надёжности:
 
 1. всё считается в памяти;
-2. результаты дня, сообщения для Telegram (outbox) и отметка replay пишутся
-   ОДНОЙ транзакцией SQLite: упали посередине — не записалось ничего, следующий
-   запуск сделает день заново, без частичных результатов;
-3. только после фиксации сообщения из outbox уходят в Telegram. Ключ сообщения
-   (сводка за дату, тревога по инциденту) уникален: повторный запуск того же дня
-   не создаёт новых сообщений, а неотправленные из-за сбоя сети уйдут при следующем запуске.
+2. результаты дня (включая полный текст отчёта в Markdown), сообщения для Telegram (outbox)
+   и отметка replay пишутся ОДНОЙ транзакцией SQLite. Фиксация этой транзакции и есть
+   момент успеха дня: упали до неё — не записалось ничего, следующий запуск сделает день заново;
+3. после фиксации — вторичные выходы: файл reports/<дата>.md (атомарно, через временный файл)
+   и отправка outbox в Telegram. Их сбой не откатывает день и не сдвигает replay назад:
+   файл восстанавливается из SQLite при следующем запуске (export_missing), а сообщения
+   остаются в outbox. Запуск в этом случае завершается кодом 3 («день сохранён, выходы неполные»).
+
+Ключ сообщения (сводка за дату, тревога по инциденту) уникален: повторный запуск того же дня
+не создаёт новых сообщений. Текст сводки от очереди не зависит: «новая тревога» или
+«продолжается» определяется только историей данных на дату отчёта.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -21,130 +27,142 @@ from pathlib import Path
 
 import pandas as pd
 
-from prime import anomalies, charts, external, factor, metrics, report, store, telegram
+from prime import anomalies, charts, external, factor, metrics, mobile, report, store, telegram
 from prime import checks as quality
 from prime.config import Settings
 from prime.markup import plain
 from prime.source import Loader, read_channels, read_facts, read_tariffs
 from prime.window import Window
 
-log = logging.getLogger(__name__)#Создаём логгер текущего модуля, имя которого при обычном импорте будет
+log = logging.getLogger(__name__)
 
 CHART_CAPTION = "Факторный анализ выручки: неделя к неделе"
+MAX_ATTEMPTS = 3  # столько раз пробуем отправить сообщение при отказе, потом — failed (см. prime resolve)
+UNDELIVERED = ("pending", "unknown", "sending", "failed")
 
 
-class OutOfHistory(Exception):#дата вне учебной истории
+class OutOfHistory(Exception):
     pass
 
 
 @dataclass
-class DayResult:#Контейнер всех результатов обработки дня
+class DayResult:
     window: Window
     checks: list[quality.Check]
-    rows: list[dict]#Рассчитанные метрики
-    evaluations: list[anomalies.Evaluation]#Результаты проверки правил аномалий
+    rows: list[dict]
+    evaluations: list[anomalies.Evaluation]
     alerts: list[anomalies.Alert]
-    week_ok: bool#	Допустимо ли недельное сравнение
+    week_ok: bool
     waterfall: factor.Waterfall
-    channels: pd.DataFrame#Изменение выручки по каналам
+    channels: pd.DataFrame
     ctx: external.ExternalContext
     summary: str
     markdown: str
     chart: Path | None
-    alert_charts: dict[str, Path] = field(default_factory=dict)  # ключ тревоги → график, по умолчанию для каждого нового объекта DayResult будет создан отдельный пустой словарь
+    alert_charts: dict[str, Path] = field(default_factory=dict)  # ключ тревоги → график
 
     @property
     def report_date(self) -> date:
         return self.window.report_date
 
 
-def window_bounds(settings: Settings, report_date: date) -> tuple[date, date]:#Определение необходимого периода данных
+def window_bounds(settings: Settings, report_date: date) -> tuple[date, date]:
     day = report_date - timedelta(days=1)
     return max(settings.first_day, day - timedelta(days=settings.lookback_days)), day
 
 
-def check_date(settings: Settings, report_date: date) -> None:#Проверка допустимости даты отчёта
-    day = report_date - timedelta(days=1)
-    if day < settings.first_day or report_date > settings.last_report_date:
+def check_date(settings: Settings, report_date: date) -> None:
+    if report_date <= settings.first_day or report_date > settings.last_report_date:
         raise OutOfHistory(
             f"Дата отчёта {report_date} вне учебной истории: допустимо "
             f"{settings.first_day + timedelta(days=1)} … {settings.last_report_date}"
         )
 
 
-def compute(conn: sqlite3.Connection, settings: Settings, loader: Loader, report_date: date,#Выполнение аналитических расчётов
+def compute(conn: sqlite3.Connection, settings: Settings, loader: Loader, report_date: date,
             use_external: bool = True, sent_keys: set[str] | None = None,
-            alert_charts: bool = True) -> DayResult:
-    check_date(settings, report_date)
-    first, day = window_bounds(settings, report_date) #Проверяем дату и определяем период
-    loader.ensure_facts(first, day)
-    loader.ensure_tariffs()#Загружаем недостающие данные в SQLite
+            alert_charts: bool = True, live: bool = False, chart_dir: Path | None = None) -> DayResult:
+    """Рассчитать день в памяти. Ничего не пишет в отчёты и outbox.
 
-    w = Window(settings, report_date, read_facts(conn, first, day), read_channels(conn, first, day), read_tariffs(conn))#Собираем данные для анализа в один объект
+    sent_keys — ключи, уже стоящие в outbox: только чтобы не рисовать заново график к тревоге,
+    которую повторно не отправят. На тексты отчёта не влияет.
+    alert_charts=False — без картинок вовсе (backfill, бот). chart_dir — куда класть картинки
+    (по умолчанию reports/; предпросмотр рисует во временную папку).
+    """
+    check_date(settings, report_date)
+    chart_dir = chart_dir or settings.reports_dir
+    first, day = window_bounds(settings, report_date)
+    loader.ensure_facts(first, day)
+    loader.ensure_tariffs()
+
+    w = Window(settings, report_date, read_facts(conn, first, day), read_channels(conn, first, day), read_tariffs(conn))
     f = w.facts.loc[day]
     log.info("Отчёт на %s: анализируем %s; платежей %d, транзакций %d, сессий %d, отмен %d",
              report_date, day, f["payments_total"], f["tx_count"], f["usage_count"], f["subs_ended"])
 
-    results = quality.run_checks(w, day)#Проверяем качество данных
+    results = quality.run_checks(w, day)
     log.info("Проверки: %s", ", ".join(f"{c.name}={c.status}" for c in results))
     reliable = w.reliable(day)
     week_ok = quality.week_is_reliable(w, day)
 
-    rows = metrics.build(w)#Рассчитываем дневные и недельные метрики
+    rows = metrics.build(w)
     for r in rows:
         r["reliable"] = reliable if r["period"] == "day" else week_ok
+        if r["period"] == "day" and not w.reliable(day - timedelta(days=7)):
+            r["prev_value"] = float("nan")
+        if not r["reliable"]:
+            r["value"] = r["prev_value"] = float("nan")
     wf = factor.week_abc(w)
-    channels = factor.week_channels(w)#Объясняем изменение выручки
+    channels = factor.week_channels(w)
     log.info("Факторы недели: %s", ", ".join(f"{name}={value:,.0f}" for name, value in wf.steps))
 
-    ctx = external.context(conn, settings, day) if use_external else external.ExternalContext(
+    ctx = external.context(conn, settings, day, live=live) if use_external else external.ExternalContext(
         enabled=False, errors=["внешние данные не запрашивались (--no-external)"])
 
-    evaluations = anomalies.evaluate_all(w)#Проверяем правила и создаём тревоги
+    evaluations = anomalies.evaluate_all(w)
     log.info("Правила: %s", ", ".join(f"{e.rule.name}={e.status}" for e in evaluations))
     alerts = anomalies.data_alerts(w, results) + anomalies.business_alerts(w, evaluations, ctx)
 
-    sent_keys = sent_keys or set()
-    new_alerts = [a for a in alerts if a.key not in sent_keys]
-    open_incidents = [a for a in alerts if a.key in sent_keys and a.kind == "business"]#ключ бизнес-тревоги входит дата начала инцидента, а не дата текущего отчёта
-    summary_text = report.summary(w, rows, results, wf, week_ok, ctx, new_alerts, open_incidents)#Формируем краткий отчёт
+    summary_text = report.summary(w, rows, results, wf, week_ok, ctx, alerts)
 
     chart = None
-    if week_ok:
-        chart = charts.save_waterfall(wf, settings.reports_dir / f"{report_date}-waterfall.png")
-    # График к каждой новой бизнес-тревоге: показатель на фоне обычного диапазона за 5 недель.
-    # Продолжающимся инцидентам сообщение не нужно — и график тоже. В backfill не рисуем (долго и незачем).
     drawn = {}
     if alert_charts:
+        if week_ok:
+            chart = charts.save_waterfall(wf, chart_dir / f"{report_date}-waterfall.png")
+        # График к бизнес-тревоге, которую ещё предстоит отправить: показатель на фоне обычного
+        # диапазона за 5 недель. Для уже стоящих в очереди инцидентов сообщение не уйдёт — и график не нужен.
         rules = {r.name: r for r in settings.rules}
-        for a in new_alerts:
-            if a.kind == "business" and a.name in rules:
+        for a in alerts:
+            if a.kind == "business" and a.name in rules and a.key not in (sent_keys or set()):
                 rule = rules[a.name]
                 drawn[a.key] = charts.save_alert(anomalies.history(w, rule, day), rule.title, rule.metric, a.start,
-                                                 settings.reports_dir / f"{report_date}-{rule.name}.png")
+                                                 chart_dir / f"{report_date}-{rule.name}.png")
     md = report.markdown(w, summary_text, alerts, results, rows, evaluations, wf, channels)
     return DayResult(w, results, rows, evaluations, alerts, week_ok, wf, channels, ctx, summary_text, md, chart,
                      drawn)
 
-#На вход поступает подключение к SQLite, на выходе — множество ключей сообщений из таблицы outbox
+
 def outbox_keys(conn: sqlite3.Connection) -> set[str]:
     return {r["key"] for r in conn.execute("select key from outbox")}
-#Эти ключи впоследствии передаются в compute(), чтобы отличать новые тревоги от продолжающихся инцидентов.
 
-#Задача функции — распределить содержимое DayResult по таблицам SQLite
+
 def save(conn: sqlite3.Connection, result: DayResult, mode: str, *, enqueue: bool, telegram_on: bool,
          mark_replay: bool, crash: bool = False) -> None:
     """Записать результаты дня одной транзакцией."""
     d = result.report_date.isoformat()
     w = result.window
-    with store.transaction(conn): #Все перечисленные операции происходят внутри одной транзакции.
+    with store.transaction(conn):
         for table in ("report_metrics", "report_checks", "report_factors", "report_anomalies", "report_external"):
-            conn.execute(f"delete from {table} where report_date = ?", (d,)) #В начале транзакции удаляем предыдущие аналитические результаты за ту же дату
+            conn.execute(f"delete from {table} where report_date = ?", (d,))
         conn.execute(
-            "insert into reports (report_date, day, mode, reliable, text, created_at) values (?, ?, ?, ?, ?, ?) "
+            "insert into reports (report_date, day, mode, reliable, text, created_at, markdown, stale) "
+            "values (?, ?, ?, ?, ?, ?, ?, 0) "
             "on conflict (report_date) do update set day = excluded.day, mode = excluded.mode, "
-            "reliable = excluded.reliable, text = excluded.text, created_at = excluded.created_at",
-            (d, w.day.isoformat(), mode, int(w.reliable(w.day)), plain(result.summary), store.now()),
+            "reliable = excluded.reliable, text = excluded.text, created_at = excluded.created_at, "
+            "markdown = excluded.markdown, stale = 0",
+            (d, w.day.isoformat(), mode, int(w.reliable(w.day)), plain(result.summary), store.now(),
+             result.markdown),
         )
         conn.executemany(
             "insert into report_metrics (report_date, period, metric, value, prev_value, reliable) values (?, ?, ?, ?, ?, ?)",
@@ -157,6 +175,8 @@ def save(conn: sqlite3.Connection, result: DayResult, mode: str, *, enqueue: boo
         )
         factor_rows = [(d, "week_abc", i, step, float(v)) for i, (step, v) in enumerate(result.waterfall.rows())]
         factor_rows += [(d, "channel", i, r["channel"], float(r["delta"])) for i, r in enumerate(result.channels.to_dict("records"))]
+        if not result.week_ok:
+            factor_rows = []
         conn.executemany(
             "insert into report_factors (report_date, model, position, step, value) values (?, ?, ?, ?, ?)", factor_rows
         )
@@ -177,33 +197,36 @@ def save(conn: sqlite3.Connection, result: DayResult, mode: str, *, enqueue: boo
         conn.executemany(
             "insert into report_external (report_date, item, value, prev_value, note) values (?, ?, ?, ?, ?)",
             [(d, i.item, i.value, i.prev_value, i.note) for i in result.ctx.items]
-            + [(d, "error", None, None, e) for e in result.ctx.errors],
+            + ([(d, "error", None, None, "; ".join(result.ctx.errors))] if result.ctx.errors else []),
         )
         if enqueue:
             status = "pending" if telegram_on else "local"
-            messages = [(f"summary:{d}", "summary", result.summary, str(result.chart) if result.chart else None)]
-            messages += [(a.key, a.kind, a.text, str(result.alert_charts[a.key]) if a.key in result.alert_charts else None)
+            messages = [(f"summary:{d}", "summary", mobile.page(result) if telegram_on else result.summary, str(result.chart) if result.chart else None)]
+            messages += [(a.key, a.kind, mobile.alert_text(result, a) if telegram_on else a.text, str(result.alert_charts[a.key]) if a.key in result.alert_charts else None)
                          for a in result.alerts]
             conn.executemany(
                 "insert into outbox (key, report_date, kind, text, photo, status, created_at) values (?, ?, ?, ?, ?, ?, ?) "
-                "on conflict (key) do nothing",  # уже было — не дублируем
+                "on conflict (key) do update set status='pending', text=excluded.text, photo=excluded.photo, "
+                "report_date=excluded.report_date, created_at=excluded.created_at "
+                "where outbox.status='local' and excluded.status='pending'",  # уже было — не дублируем
                 [(key, d, kind, text, photo, status, store.now()) for key, kind, text, photo in messages],
             )
         if crash:
             raise RuntimeError("учебный сбой: результаты дня записаны в транзакцию, но она не зафиксирована")
         if mark_replay:
-            store.set_state(conn, "replay_last_done", d)
+            store.advance_replay(conn, result.report_date)
     log.info("Результаты за %s записаны (%s)%s", d, mode, ", отметка replay обновлена" if mark_replay else "")
 
 
-def _f(v) -> float | None:#Она преобразует числовые показатели в обычный Python float, а отсутствующие значения — в None
+def _f(v) -> float | None:
     try:
         return None if v is None or pd.isna(v) else float(v)
     except TypeError:
         return None
 
 
-def send_one(settings: Settings, kind: str, text: str, photo: str | Path | None) -> None:#Определяет способ отправки одного сообщения
+def send_one(settings: Settings, kind: str, text: str, photo: str | Path | None,
+             chat: str | None = None) -> None:
     """Одно сообщение из outbox.
 
     * Тревога с графиком — одной картинкой, текст тревоги в подписи (лимит подписи 1024 символа).
@@ -211,7 +234,7 @@ def send_one(settings: Settings, kind: str, text: str, photo: str | Path | None)
     * Сводка — текстом, под ней каскадная диаграмма. Диаграмма вторична: если она не ушла,
       текст уже доставлен, повторно его не шлём.
     """
-    token, chat = settings.telegram_token, settings.telegram_chat_id
+    token, chat = settings.telegram_token, chat or settings.telegram_chat_id  # chat — ответ боту
     path = Path(photo) if photo and Path(photo).exists() else None
     if path and kind != "summary" and len(plain(text)) <= 1024:
         try:
@@ -229,37 +252,100 @@ def send_one(settings: Settings, kind: str, text: str, photo: str | Path | None)
             log.warning("Диаграмма не отправлена: %s", error)
 
 
-def deliver(conn: sqlite3.Connection, settings: Settings) -> tuple[int, int]: #Перебирает очередь сообщений
-    """Отправить сообщения из outbox. Вернуть (отправлено, осталось)."""
+def undelivered(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Сообщения, которые не доставлены: ждут, требуют сверки с чатом или отклонены."""
+    marks = ",".join("?" * len(UNDELIVERED))
+    return conn.execute(f"select key, status, attempts, error from outbox where status in ({marks}) "
+                        "order by report_date, key", UNDELIVERED).fetchall()
+
+
+def deliver(conn: sqlite3.Connection, settings: Settings) -> tuple[int, int]:
+    """Отправить сообщения из outbox. Вернуть (отправлено, не доставлено всего).
+
+    * Успех — status sent.
+    * DeliveryUnknown (потерян ответ, 5xx) — status unknown, автоматически не повторяем, рассылку
+      останавливаем: связь, скорее всего, не работает и для остальных.
+    * 400 — отказ именно этому сообщению (длина, разметка, подпись): status failed, идём дальше.
+    * Прочий отказ (401, 403, 429 после повторов, нет соединения) — attempts + 1 и остановка.
+      После MAX_ATTEMPTS попыток сообщение получает failed: одна запись не держит очередь вечно.
+    Записи failed и unknown видны в prime status; повтор разрешает prime resolve <ключ> retry.
+    """
     pending = conn.execute(
         "select * from outbox where status = 'pending' "
         "order by report_date, case kind when 'summary' then 0 when 'data' then 1 else 2 end, created_at"
     ).fetchall()
+
+    def remaining():
+        return len(undelivered(conn))
+
     if not pending:
-        return 0, 0 #Сколько сообщений отправили и сколько осталось
+        return 0, remaining()
     if not settings.telegram_enabled:
         log.warning("Telegram не настроен (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID): %d сообщений ждут", len(pending))
-        return 0, len(pending)#Сколько сообщений отправили и сколько осталось
+        return 0, remaining()
     sent = 0
     for row in pending:
+        # Один получатель даже при одновременных report и replay. После аварии
+        # запись sending требует ручной сверки, как и потеря ответа Telegram.
+        claim = conn.execute("update outbox set status='sending' where key=? and status='pending'",
+                             (row["key"],))
+        if not claim.rowcount:
+            continue
         try:
             send_one(settings, row["kind"], row["text"], row["photo"])
+        except telegram.DeliveryUnknown as error:
+            _mark(conn, row, "unknown", error)
+            return sent, remaining()
         except telegram.TelegramError as error:
-            with store.transaction(conn):
-                conn.execute("update outbox set error = ? where key = ?", (str(error), row["key"]))
-            log.warning("Не отправлено %s: %s; повторим при следующем запуске", row["key"], error)
-            return sent, len(pending) - sent #Сколько сообщений отправили и сколько осталось
+            attempts = row["attempts"] + 1
+            if error.status == 400:
+                _mark(conn, row, "failed", error, attempts)
+                continue
+            _mark(conn, row, "failed" if attempts >= MAX_ATTEMPTS else "pending", error, attempts)
+            return sent, remaining()
         with store.transaction(conn):
             conn.execute("update outbox set status = 'sent', sent_at = ?, error = null where key = ?",
                          (store.now(), row["key"]))
         sent += 1
         log.info("Отправлено в Telegram: %s", row["key"])
-    return sent, 0#Сколько сообщений отправили и сколько осталось
+    return sent, remaining()
+
+
+def _mark(conn: sqlite3.Connection, row, status: str, error: Exception, attempts: int | None = None) -> None:
+    attempts = row["attempts"] if attempts is None else attempts
+    conn.execute("update outbox set error=?, status=?, attempts=? where key=?",
+                 (str(error), status, attempts, row["key"]))
+    log.warning("Telegram %s: %s; статус %s, попыток %d", row["key"], error, status, attempts)
+
+
+def _write_atomic(path: Path, text: str) -> Path:
+    """Записать файл целиком или не трогать вовсе: временный файл рядом и os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
 
 
 def write_local(settings: Settings, result: DayResult) -> Path:
     """Полный отчёт в Markdown — запасной канал без сети."""
-    path = settings.reports_dir / f"{result.report_date}.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(result.markdown, encoding="utf-8")
-    return path
+    return _write_atomic(settings.reports_dir / f"{result.report_date}.md", result.markdown)
+
+
+def export_missing(conn: sqlite3.Connection, settings: Settings) -> list[Path]:
+    """Восстановить файлы reports/<дата>.md, которых нет на диске, из текста в SQLite.
+
+    Так сбой записи файла после фиксации дня не теряет отчёт: следующий запуск его допишет.
+    """
+    written = []
+    for row in conn.execute("select report_date, markdown from reports where markdown is not null "
+                            "order by report_date"):
+        path = settings.reports_dir / f"{row['report_date']}.md"
+        if not path.exists():
+            written.append(_write_atomic(path, row["markdown"]))
+            log.info("Восстановлен файл отчёта %s", path.name)
+    return written
