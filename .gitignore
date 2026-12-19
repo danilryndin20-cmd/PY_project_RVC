@@ -31,6 +31,7 @@ build/
 dist/
 *.egg-info
 .mypy_cache/
+.pytest_cache/
 .ruff_cache/
 
 # ============================================================
@@ -53,6 +54,12 @@ Thumbs.db
 logs/
 reports/
 
-# Настройки предпросмотра в приложении Claude
+
 .claude/
 backups/
+evidence/
+
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.dpapi

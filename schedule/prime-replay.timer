@@ -1,0 +1,10 @@
+[Unit]
+Description=PRIME daily at 09 Moscow time
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Europe/Moscow
+Persistent=true
+Unit=prime-replay.service
+
+[Install]
+WantedBy=timers.target

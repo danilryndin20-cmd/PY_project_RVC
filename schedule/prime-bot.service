@@ -1,0 +1,21 @@
+[Unit]
+Description=PRIME Telegram bot (/report, /period)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=prime
+WorkingDirectory=/opt/prime
+ExecStart=/opt/prime/.venv/bin/prime bot
+Environment=MPLBACKEND=Agg
+Environment=PYTHONUTF8=1
+Environment=PRIME_RUN_SOURCE=bot
+Restart=always
+RestartSec=30
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

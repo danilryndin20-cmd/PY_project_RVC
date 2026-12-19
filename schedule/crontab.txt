@@ -1,8 +1,11 @@
 # cron (macOS / Linux / сервер). Открыть редактор: crontab -e
 # Полный путь к uv подскажет `which uv`; время — по часовому поясу машины (на серверах обычно UTC).
+# flock -n: если прошлый запуск ещё идёт, новый не стартует (как IgnoreNew в Планировщике Windows).
+# PRIME_RUN_SOURCE=schedule: в журнале запусков (prime status) плановые запуски отличаются от ручных.
+# mkdir -p logs: на чистом клоне папки ещё нет, а без неё cron не откроет logs/scheduler.log и не запустит команду.
 
 # Раз в сутки в 09:00
-0 9 * * * cd /home/prime/prime-monitor && /home/prime/.local/bin/uv run prime replay >> logs/scheduler.log 2>&1
+0 9 * * * cd /home/prime/prime-monitor && mkdir -p logs && PRIME_RUN_SOURCE=schedule flock -n logs/replay.lock /home/prime/.local/bin/uv run prime replay >> logs/scheduler.log 2>&1
 
 # Раз в минуту — для демонстрации недели учебного времени за несколько минут
-# * * * * * cd /home/prime/prime-monitor && /home/prime/.local/bin/uv run prime replay >> logs/scheduler.log 2>&1
+# * * * * * cd /home/prime/prime-monitor && mkdir -p logs && PRIME_RUN_SOURCE=schedule flock -n logs/replay.lock /home/prime/.local/bin/uv run prime replay >> logs/scheduler.log 2>&1

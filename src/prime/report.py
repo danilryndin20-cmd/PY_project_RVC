@@ -16,13 +16,13 @@ from prime.anomalies import WEEKDAYS, Alert, Evaluation
 from prime.external import ExternalContext
 from prime.factor import Waterfall, main_driver
 from prime.markup import esc, italic, plain, table
-from prime.metrics import BY_NAME, change
+from prime.metrics import BY_NAME, change, cohort_churn
 from prime.window import Window
 
 
-def num(v: float, digits: int = 0) -> str: #преобразует число в удобную для чтения строку
+def num(v: float, digits: int = 0) -> str:
     if v is None or (isinstance(v, float) and math.isnan(v)):
-        return "—" #Проверка отсутствующих значений
+        return "—"
     return f"{v:,.{digits}f}".replace(",", " ").replace(".", ",")
 
 
@@ -34,17 +34,25 @@ def money(v: float) -> str:
     return f"{num(v)} ₽"
 
 
-def signed_money(v: float) -> str: #функция тоже форматирует деньги, но обязательно указывает направление изменения
+def signed_money(v: float) -> str:
     sign = "+" if v >= 0 else "−"
     if abs(v) >= 1e6:
         return f"{sign}{num(abs(v) / 1e6, 2)} млн"
     return f"{sign}{num(abs(v) / 1e3, 0)} тыс"
 
 
-def pct(v: float | None, digits: int = 1) -> str: # преобразует дробь в процентное значение со знаком
+def _signed(text: str) -> str:
+    """Русская запись числа со знаком; округлённый ноль — без знака (не «−0,0»)."""
+    text = text.replace(".", ",")
+    if not any(ch in "123456789" for ch in text):
+        return text.lstrip("+-")
+    return text.replace("-", "−")
+
+
+def pct(v: float | None, digits: int = 1) -> str:
     if v is None or math.isnan(v):
         return "—"
-    return f"{v:+.{digits}%}".replace(".", ",").replace("-", "−")
+    return _signed(f"{v:+.{digits}%}")
 
 
 def delta(value: float, prev: float, unit: str = "") -> str:
@@ -52,7 +60,7 @@ def delta(value: float, prev: float, unit: str = "") -> str:
     if unit == "share":
         if any(x is None or math.isnan(x) for x in (value, prev)):
             return "—"
-        return f"{(value - prev) * 100:+.1f}".replace(".", ",").replace("-", "−") + " п.п."
+        return _signed(f"{(value - prev) * 100:+.1f}") + " п.п."
     c = change(value, prev)
     if c is None:
         return "—"
@@ -74,17 +82,51 @@ def _day(d) -> str:
     return f"{WEEKDAYS[d.weekday()]} {d:%d.%m}"
 
 
+def market_lines(ctx: ExternalContext) -> list[str]:
+    """Группируем по поставщику. Дата курса и день торгов могут отличаться от даты отчёта."""
+    fx = [i for i in ctx.items if not i.is_index and i.value is not None]
+    indices = [i for i in ctx.items if i.is_index and i.value is not None]
+    count = bool(fx) + bool(indices)
+    if not count:
+        return []
+    label = "2 источника" if count == 2 else "1 источник"
+    lines = [f"🌐 <b>Внешние данные · {label}</b>", "Изменение к прошлой неделе"]
+    if fx:
+        lines.extend(["", "🏦 <b>Банк России</b>"])
+        flags = {"USD": "🇺🇸", "CNY": "🇨🇳", "EUR": "🇪🇺"}
+        dates = {i.as_of for i in fx}
+        for item in fx:
+            name = f"{flags.get(item.item, '')} {esc(item.item)}".strip()
+            suffix = f" · {item.as_of:%d.%m.%Y}" if len(dates) > 1 and item.as_of else ""
+            lines.append(f"{name} — {num(item.value, 2)} ₽ ({pct(item.change)}){suffix}")
+        if len(dates) == 1 and fx[0].as_of:
+            lines.append(f"📅 Курс на {fx[0].as_of:%d.%m.%Y}")
+        lines.append('🔗 <a href="https://www.cbr.ru/currency_base/daily/">Источник — ЦБ РФ</a>')
+    if indices:
+        lines.extend(["", "📈 <b>Московская биржа</b>"])
+        for item in indices:
+            lines.append(f"{esc(item.item)} — {num(item.value)} п. ({pct(item.change)})")
+            if item.as_of:
+                lines.append(f"📅 Закрытие торгов {item.as_of:%d.%m.%Y}")
+        lines.append('🔗 <a href="https://www.moex.com/ru/indices">Источник — ПАО Московская Биржа</a>')
+    return lines
+
+
 def summary(w: Window, rows: list[dict], results: list[quality.Check], wf: Waterfall,
-            week_ok: bool, ctx: ExternalContext, alerts: list[Alert], open_incidents: list[Alert]) -> str:
+            week_ok: bool, ctx: ExternalContext, alerts: list[Alert]) -> str:
     """Утренняя сводка в HTML-разметке Telegram.
 
     Порядок — от важного к деталям: тревоги и качество данных, затем цифры дня
     таблицей, неделя с факторами, рынок. На телефоне главное видно без прокрутки.
+
+    Текст зависит только от данных на дату отчёта: тревога «новая», если инцидент начался
+    в анализируемый день, иначе «продолжается». Состояние очереди Telegram здесь не участвует,
+    поэтому отчёт за дату одинаков при любом порядке запусков.
     """
     day = w.day
     week = w.week(day)
-    m = {(r["period"], r["metric"]): r for r in rows} #преобразуем список в словарь, ключом которого является кортеж из двух значений - день/неделя и метрика 
-    reliable = w.reliable(day) # проверяется наличие данных и прохождение необходимых проверок качества
+    m = {(r["period"], r["metric"]): r for r in rows}
+    reliable = w.reliable(day)
     lines = [
         f"📊 <b>ПРАЙМ · отчёт на {w.report_date:%d.%m.%Y}</b>",
         f"Данные за {_day(day)} (UTC)",
@@ -92,13 +134,14 @@ def summary(w: Window, rows: list[dict], results: list[quality.Check], wf: Water
     ]
 
     # 1. Статус: тревоги, открытые инциденты, качество данных.
-    new = [a for a in alerts if a.kind == "business"] #У нас есть список объектов alerts. Из него мы выбираем только тревоги, относящиеся непосредственно к бизнесу
+    business = [a for a in alerts if a.kind == "business"]
+    new = [a for a in business if a.is_new]
+    ongoing = [a for a in business if not a.is_new]
     if new:
         titles = ", ".join(a.title.lower() for a in new)
-        lines.append(f"🚨 <b>Тревога:</b> {esc(titles)} — подробности в следующем сообщении")
-    for a in open_incidents: #уже открытые инциденты
-        lines.append(f"🔁 Продолжается: {esc(a.title.lower())} (с {_day(a.start)}), повторно не присылаем")
-    #делем на три кучи - проблемы, информация, сделанные
+        lines.append(f"🚨 <b>Тревога:</b> {esc(titles)}")
+    for a in ongoing:
+        lines.append(f"🔁 Продолжается: {esc(a.title.lower())} (с {_day(a.start)})")
     bad = [c for c in results if c.status in (quality.WARN, quality.FAIL) and c.name not in quality.INFO_ONLY]
     info = [c for c in results if c.status in (quality.WARN, quality.FAIL) and c.name in quality.INFO_ONLY]
     done = [c for c in results if c.status != quality.SKIP and c.name not in quality.INFO_ONLY]
@@ -107,9 +150,15 @@ def summary(w: Window, rows: list[dict], results: list[quality.Check], wf: Water
     else:
         problems = "; ".join(("⛔ " if c.status == quality.FAIL else "⚠️ ") + quality.PROBLEMS[c.name][0] for c in bad)
         lines.append(f"<b>Качество данных:</b> {len(done) - len(bad)} из {len(done)} проверок в норме — {esc(problems)}")
+    for c in results:
+        if c.name == "mcc" and c.status == quality.SKIP:
+            lines.append(f"ℹ️ MCC: {esc(c.message)}")
     for c in info:
+        if c.name == "mcc":
+            lines.append(f"ℹ️ Неизвестные MCC: {esc(c.value)}. На выручку подписки не влияют.")
+            continue
         lines.append(f"ℹ️ Справочник: {esc(quality.PROBLEMS[c.name][0])} — на расчёт выручки не влияет")
-    if not new and not open_incidents and reliable:
+    if not business and reliable:
         lines.append("✅ Аномалий нет")
     lines.append("")
 
@@ -131,44 +180,48 @@ def summary(w: Window, rows: list[dict], results: list[quality.Check], wf: Water
                 row("Активные", "active_end"),
             ]),
         ]
-    else: #Если данные недостоверны
-        problems = [c.message for c in results if c.name in quality.BLOCKING and c.status == quality.FAIL] # ТОЛЬКО ТЕ КОТОРЫЕ блокируют
+    else:
+        problems = [c.message for c in results if c.name in quality.BLOCKING and c.status == quality.FAIL]
         lines += [
             "⛔ <b>Данные за день недостоверны</b>",
             "Показатели дня не приводим, тревоги по ним не проверялись.",
-            *[f"• {esc(p)}" for p in problems], # распаковка списка
+            *[f"• {esc(p)}" for p in problems],
         ]
     lines.append("")
 
     # 3. Неделя: выручка и вклад факторов (цепные подстановки), отток.
     if week_ok:
         rw = m[("week", "revenue")]
-        driver, _ = main_driver(wf)#rw-Недельная выручка, driver-Главный фактор изменения выручки, churn-Недельный отток
+        driver, _ = main_driver(wf)
         churn = m[("week", "churn")]
         lines += [
             f"<b>Неделя</b> {week[0]:%d.%m}–{week[-1]:%d.%m} · к предыдущей",
             f"Выручка <b>{money(rw['value'])}</b> ({delta(rw['value'], rw['prev_value'])})",
             table([(name, signed_money(v) + " ₽") for name, v in wf.steps]),
             f"Главный фактор: {esc(driver.lower())}",
-            f"Отток: {fmt('churn', churn['value'])} ({delta(churn['value'], churn['prev_value'], 'share')})",
+            _churn_line(w, week, churn),
         ]
     else:
-        lines.append("<b>Неделя:</b> в окне есть дни с неполными данными — недельные сравнения не приводим.")
+        lines.append("<b>Неделя:</b> для сравнения нужны две полные недели. В истории есть пропуски или недостаточно дней.")
 
     # 4. Рынок — контекст, а не причина: в тревогах о выручке он приводится для сравнения.
-    parts = []
-    for item in ctx.items:          #перебираем внешние экономические показатели
-        if item.value is None:
-            continue
-        unit = " ₽" if item.item in ("USD", "CNY", "EUR") else ""
-        parts.append(f"{item.item} {num(item.value, 2 if unit else 0)}{unit} ({pct(item.change)})")#мы задаём два знака после запятой для валют и ноль знаков для индекса
-    if parts or ctx.errors:
+    if ctx.items or ctx.errors:
         lines.append("")
-    if parts:
-        lines.append("🌐 Рынок к прошлой неделе: " + esc(" · ".join(parts)))
-    if ctx.errors:
-        lines.append(italic("Внешние данные получить не удалось: " + "; ".join(ctx.errors)))
+    lines.extend(market_lines(ctx))
+    if ctx.live:
+        lines.extend(esc(f"{i.item} · {i.note}") for i in ctx.items)
+    if ctx.errors and ctx.enabled:
+        lines.append(italic("Внешние данные получить не удалось или они неполны: " + "; ".join(ctx.errors)))
+    elif ctx.errors:
+        lines.append(italic("Внешние данные: " + "; ".join(ctx.errors)))
     return "\n".join(lines).strip()
+
+
+def _churn_line(w: Window, week: list, churn: dict) -> str:
+    """Отток недели по С5: из базы на начало недели. Не определён — пишем почему, а не прочерк."""
+    if churn["value"] != churn["value"]:
+        return f"Отток: не рассчитан — {esc(cohort_churn(w, week)[1])}"
+    return f"Отток: {fmt('churn', churn['value'])} ({delta(churn['value'], churn['prev_value'], 'share')})"
 
 
 def markdown(w: Window, summary_text: str, alerts: list[Alert], results: list[quality.Check],
@@ -187,12 +240,15 @@ def markdown(w: Window, summary_text: str, alerts: list[Alert], results: list[qu
         d, wk = by[("day", name)], by[("week", name)]
         out.append(f"| {mdef.title} | {fmt(name, d['value'])} | {fmt(name, d['prev_value'])} | "
                    f"{fmt(name, wk['value'])} | {fmt(name, wk['prev_value'])} |")
-    out += ["", f"## Факторный анализ: {wf.title}", "", "| Шаг | ₽ |", "|---|---:|"]
-    for step, value in wf.rows():
-        out.append(f"| {step} | {num(value)} |")
-    out += ["", "### По каналам привлечения (неделя к неделе)", "", "| Канал | Пред. неделя | Неделя | Изменение |", "|---|---:|---:|---:|"]
-    for r in channels.to_dict("records"):
-        out.append(f"| {r['channel']} | {num(r['prev'])} | {num(r['current'])} | {num(r['delta'])} |")
+    if all(r.get("reliable", True) for r in rows if r["period"] == "week"):
+        out += ["", f"## Факторный анализ: {wf.title}", "", "| Шаг | ₽ |", "|---|---:|"]
+        for step, value in wf.rows():
+            out.append(f"| {step} | {num(value)} |")
+        out += ["", "### По каналам привлечения (неделя к неделе)", "", "| Канал | Пред. неделя | Неделя | Изменение |", "|---|---:|---:|---:|"]
+        for r in channels.to_dict("records"):
+            out.append(f"| {r['channel']} | {num(r['prev'])} | {num(r['current'])} | {num(r['delta'])} |")
+    else:
+        out += ["", "Факторный анализ пропущен. Для сравнения нужны две полные недели."]
     out += ["", "## Правила аномалий", "", "| Правило | Статус | Значение | Ожидание | Границы |", "|---|---|---:|---:|---|"]
     for ev in evaluations:
         digits = 4 if ev.rule.metric == "failed_share" else 0
