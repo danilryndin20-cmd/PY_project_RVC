@@ -48,7 +48,7 @@ class Waterfall:
 
 
 def _abc(w: Window, days: list[date]) -> tuple[float, float, float, float]:
-    f = w.facts.loc[days]
+    f = w.facts.reindex(days)
     revenue = f["revenue_kop"].sum() / 100
     payments = f["payments_ok"].sum()
     a = f["active_end"].mean()
@@ -93,7 +93,9 @@ def week_channels(w: Window) -> pd.DataFrame:
     prev = ch[ch["day"].isin(prev_days)].groupby("channel")["revenue_kop"].sum() / 100
     out = pd.DataFrame({"prev": prev, "current": cur}).fillna(0.0)
     out["delta"] = out["current"] - out["prev"]
-    return out.sort_values("delta", key=abs, ascending=False).reset_index(names="channel")
+    # При равных изменениях порядок задаёт название канала.
+    out = out.sort_index()
+    return out.sort_values("delta", key=abs, ascending=False, kind="stable").reset_index(names="channel")
 
 
 def main_driver(wf: Waterfall) -> tuple[str, float]:
