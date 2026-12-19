@@ -14,22 +14,6 @@ import pandas as pd
 
 from prime.config import Settings
 
-def new_cancellations(facts: pd.DataFrame, days: list[date]) -> float:
-    """Отмены за дни периода у подписок, оформленных в этом же периоде (С5: их нет в базе на начало).
-
-    На j-й день периода (j = 0, 1, …) подписка оформлена внутри периода, если её срок жизни
-    в календарных днях UTC не больше j: на первом дне — только ends_age0, на втором — 0 и 1, и т. д.
-    Отмена раньше оформления (ends_invalid) тоже не из начальной базы. Срок жизни хранится до 6 дней,
-    поэтому период — не длиннее недели. Нет данных о сроке хотя бы за один день — NaN, а не ноль.
-    """
-    if len(days) > 7:
-        raise ValueError("срок жизни отмен хранится до 6 дней: период не длиннее недели")
-    f = facts.reindex(days)
-    if any(c not in f.columns for c in AGE_COLUMNS) or f[AGE_COLUMNS].isna().any().any():
-        return float("nan")
-    return float(sum(f.at[d, "ends_invalid"] + sum(f.at[d, f"ends_age{k}"] for k in range(j + 1))
-                     for j, d in enumerate(days)))
-
 
 
 AGE_COLUMNS = ["ends_invalid", *(f"ends_age{k}" for k in range(7))]
