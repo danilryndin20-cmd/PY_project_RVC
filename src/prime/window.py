@@ -1,6 +1,6 @@
 """Окно истории, на котором считается отчёт: факты по дням, каналы, тарифы.
 
-Отчет за дату D описывает день X = D − 1 и неделю X−6…X. В окно попадают только
+Отчёт за дату D описывает день X = D − 1 и неделю X−6…X. В окно попадают только
 дни не позже X — всё, что случилось после, отчёту за D неизвестно.
 """
 
@@ -15,6 +15,26 @@ import pandas as pd
 from prime.config import Settings
 
 
+AGE_COLUMNS = ["ends_invalid", *(f"ends_age{k}" for k in range(7))]
+
+
+def new_cancellations(facts: pd.DataFrame, days: list[date]) -> float:
+    """Отмены за дни периода у подписок, оформленных в этом же периоде (С5: их нет в базе на начало).
+
+    На j-й день периода (j = 0, 1, …) подписка оформлена внутри периода, если её срок жизни
+    в календарных днях UTC не больше j: на первом дне — только ends_age0, на втором — 0 и 1, и т. д.
+    Отмена раньше оформления (ends_invalid) тоже не из начальной базы. Срок жизни хранится до 6 дней,
+    поэтому период — не длиннее недели. Нет данных о сроке хотя бы за один день — NaN, а не ноль.
+    """
+    if len(days) > 7:
+        raise ValueError("срок жизни отмен хранится до 6 дней: период не длиннее недели")
+    f = facts.reindex(days)
+    if any(c not in f.columns for c in AGE_COLUMNS) or f[AGE_COLUMNS].isna().any().any():
+        return float("nan")
+    return float(sum(f.at[d, "ends_invalid"] + sum(f.at[d, f"ends_age{k}"] for k in range(j + 1))
+                     for j, d in enumerate(days)))
+
+
 def daily_metrics(facts: pd.DataFrame) -> pd.DataFrame:
     """Бизнес-метрики по дням из фактов. Зерно — календарный день UTC."""
     m = pd.DataFrame(index=facts.index)
@@ -25,7 +45,18 @@ def daily_metrics(facts: pd.DataFrame) -> pd.DataFrame:
     m["subs_started"] = facts["subs_started"]
     m["subs_ended"] = facts["subs_ended"]
     m["active_end"] = facts["active_end"]
-    m["churn"] = facts["subs_ended"] / facts["active_end"].shift(1).replace(0, np.nan)
+    # Знаменатель — активные на конец предыдущего КАЛЕНДАРНОГО дня. Не shift(1): в хранилище
+    # бывают разрывы, и сдвиг на строку взял бы день месячной давности.
+    previous = [d - timedelta(days=1) for d in facts.index]
+    active_before = facts["active_end"].reindex(previous).to_numpy(dtype="float64", copy=True)
+    active_before[active_before == 0] = np.nan
+    # Отток за день по С5: отмены из базы на начало дня — без отменённых в день оформления.
+    # Все отмены (subs_ended) остаются отдельной метрикой и входом правила аномалий.
+    if all(c in facts.columns for c in AGE_COLUMNS):
+        new = (facts["ends_age0"] + facts["ends_invalid"]).to_numpy(dtype="float64")  # NaN, если срок не загружен
+    else:
+        new = np.full(len(facts), np.nan)
+    m["churn"] = (facts["subs_ended"].to_numpy(dtype="float64") - new) / active_before
     return m
 
 
