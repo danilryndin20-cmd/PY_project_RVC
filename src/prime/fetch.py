@@ -45,12 +45,30 @@ def _pause(attempt: int) -> float:
     return base * 2 ** (attempt - 1)
 
 
-def get(url: str, params: dict | None = None, attempts: int = ATTEMPTS) -> bytes:
+def get(url: str, params: dict | None = None, attempts: int = ATTEMPTS, *, proxy: str | None = None) -> bytes:
     """Скачать ответ. Вернуть байты или поднять FetchError с причиной и числом попыток."""
     for attempt in range(1, attempts + 1):
         STATS.requests += 1
         try:
-            response = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+            ca = os.environ.get("MOEX_CA_FILE") if url.startswith("https://iss.moex.com/") else None
+            if proxy:
+                # Только этот запрос. Не используем системные прокси и не следуем редиректам.
+                with requests.Session() as session:
+                    session.trust_env = False
+                    response = session.get(url, params=params, headers=HEADERS, timeout=TIMEOUT,
+                                           proxies={"https": proxy}, allow_redirects=False, verify=ca or True)
+                if response.is_redirect:
+                    raise FetchError("Неожиданное перенаправление Мосбиржи", attempt)
+            elif ca:
+                response = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT,
+                                        verify=ca, allow_redirects=False)
+            else:
+                response = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+        except requests.exceptions.SSLError:
+            raise FetchError("Ошибка TLS при подключении к источнику", attempt) from None
+        except requests.exceptions.ProxyError:
+            reason = "HTTP-прокси не установил соединение с источником"
+            status = None
         except (requests.Timeout, requests.ConnectionError) as error:
             reason = f"{type(error).__name__}: нет ответа или обрыв связи"
             status = None
