@@ -30,6 +30,7 @@ def italic(text: object) -> str:
 
 def plain(text: str) -> str:
     """Тот же текст без тегов: для консоли, Markdown-отчёта и хранилища."""
+    text = re.sub(r'<a href="(https://[^"]+)">([^<]+)</a>', r"\2 (\1)", text)
     return html.unescape(_TAGS.sub("", text))
 
 

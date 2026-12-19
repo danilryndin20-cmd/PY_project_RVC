@@ -5,7 +5,8 @@
 * сырьё по дням: daily_facts, daily_channel, tariffs, fx_rates, index_history —
   то, что загружено из учебной базы и внешних API;
 * результаты отчёта: report_* — по одной записи на дату отчёта;
-* служебное: outbox (сообщения в Telegram), runs (журнал запусков), state (replay).
+* служебное: outbox (сообщения в Telegram), runs (журнал запусков), state (replay),
+  index_checked (дни, за которые API Мосбиржи подтвердил отсутствие или наличие торгов).
 
 У каждой таблицы есть первичный ключ, поэтому повторная обработка дня
 заменяет строки, а не дописывает новые. Результаты дня пишутся одной
@@ -14,14 +15,15 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
-#Дневные бизнес-показатели
+
 SCHEMA = """
-create table if not exists daily_facts ( 
+create table if not exists daily_facts (
     day               text primary key,
     payments_total    integer not null,
     payments_ok       integer not null,
@@ -36,13 +38,23 @@ create table if not exists daily_facts (
     subs_ended        integer not null,
     active_end        integer not null,
     tx_count          integer not null,
+    unknown_mcc       integer,
+    null_mcc          integer,
+    ends_invalid      integer,
+    ends_age0         integer,
+    ends_age1         integer,
+    ends_age2         integer,
+    ends_age3         integer,
+    ends_age4         integer,
+    ends_age5         integer,
+    ends_age6         integer,
     tx_ok_kop         integer not null,
     usage_count       integer not null,
     usage_bad         integer not null,
     tickets           integer not null,
     loaded_at         text not null
 );
-create table if not exists daily_channel ( 
+create table if not exists daily_channel (
     day          text not null,
     channel      text not null,
     payments_ok  integer not null,
@@ -60,7 +72,7 @@ create table if not exists tariffs (
     valid_to    text not null,
     primary key (tariff_id, valid_from)
 );
-create table if not exists fx_rates ( 
+create table if not exists fx_rates (
     on_date  text not null,
     currency text not null,
     cbr_date text not null,
@@ -73,7 +85,12 @@ create table if not exists index_history (
     close      real not null,
     primary key (ticker, trade_date)
 );
-create table if not exists fetch_log ( 
+create table if not exists index_checked (
+    ticker text not null,
+    day    text not null,
+    primary key (ticker, day)
+);
+create table if not exists fetch_log (
     source     text not null,
     day        text not null,
     fetched_at text not null,
@@ -85,7 +102,9 @@ create table if not exists reports (
     mode         text not null,
     reliable     integer not null,
     text         text not null,
-    created_at   text not null
+    created_at   text not null,
+    markdown     text,
+    stale        integer not null default 0
 );
 create table if not exists report_metrics (
     report_date text not null,
@@ -147,18 +166,30 @@ create table if not exists outbox (
     status      text not null,
     created_at  text not null,
     sent_at     text,
-    error       text
+    error       text,
+    attempts    integer not null default 0
 );
-create table if not exists runs ( 
+create table if not exists runs (
     run_id      integer primary key autoincrement,
     command     text not null,
     report_date text,
     started_at  text not null,
     finished_at text,
     status      text not null,
-    error       text
+    error       text,
+    source      text
 );
-create table if not exists state ( 
+create table if not exists bot_guests (
+    ref text primary key,
+    nickname text not null unique,
+    inviter text not null,
+    expires real not null,
+    account text unique,
+    name text,
+    active integer not null default 0
+);
+
+create table if not exists state (
     key   text primary key,
     value text not null
 );
@@ -169,45 +200,79 @@ def now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def connect(db_path: Path) -> sqlite3.Connection: #подключение к SQLite и подготовка
-    db_path.parent.mkdir(parents=True, exist_ok=True)#Путь к файлу локальной базы
+def connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     # isolation_level=None: транзакции открываем сами (см. transaction), без неявных BEGIN.
     conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
-    conn.row_factory = sqlite3.Row # можно обращаться не через кортеж а по названию столбца 
-    conn.execute("pragma journal_mode=wal")  # дашборд читает, пока replay пишет, Write-Ahead Logging, специальный режим журналирования SQLite
+    conn.row_factory = sqlite3.Row
+    conn.execute("pragma journal_mode=wal")  # дашборд читает, пока replay пишет
     conn.executescript(SCHEMA)
-    return conn #После этого другие модули могут выполнять SQL-запросы через объект conn
+    # Хранилище из прошлых версий: create table if not exists новых колонок не добавит.
+    # NULL в unknown_mcc означает, что MCC ещё не проверяли; NULL в null_mcc — кэш до разделения
+    # пустых и неизвестных кодов; NULL в ends_age*/ends_invalid — срок жизни отмен не загружался
+    # (не ноль: отток по С5 за такие дни не считается, пока кэш не дополнят).
+    for table, column, declaration in MIGRATIONS:
+        if column not in {row["name"] for row in conn.execute(f"pragma table_info({table})")}:
+            conn.execute(f"alter table {table} add column {column} {declaration}")
+    return conn
+
+
+MIGRATIONS = [
+    ("daily_facts", "unknown_mcc", "integer"),
+    ("daily_facts", "null_mcc", "integer"),
+    ("daily_facts", "ends_invalid", "integer"),
+    ("daily_facts", "ends_age0", "integer"),
+    ("daily_facts", "ends_age1", "integer"),
+    ("daily_facts", "ends_age2", "integer"),
+    ("daily_facts", "ends_age3", "integer"),
+    ("daily_facts", "ends_age4", "integer"),
+    ("daily_facts", "ends_age5", "integer"),
+    ("daily_facts", "ends_age6", "integer"),
+    ("reports", "markdown", "text"),
+    ("reports", "stale", "integer not null default 0"),
+    ("outbox", "attempts", "integer not null default 0"),
+    ("runs", "source", "text"),
+]
 
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Всё внутри — одна транзакция: либо целиком, либо ничего.""" #Транзакция — группа операций с базой данных, которая рассматривается как единое целое
+    """Всё внутри — одна транзакция: либо целиком, либо ничего."""
     conn.execute("begin")
     try:
-        yield conn #Всё, что находится внутри блока with(из декоратора), выполняется в момент, когда функция transaction() приостановлена на строке yield conn
+        yield conn
     except BaseException:
-        conn.rollback() #Отменяет изменения транзакции
+        conn.rollback()
         raise
     else:
-        conn.commit() # Подтверждает изменения
+        conn.commit()
 
 
-def get_state(conn: sqlite3.Connection, key: str) -> str | None: # key - название параметра, который необходимо найти
-    row = conn.execute("select value from state where key = ?", (key,)).fetchone() # Возвращает одну найденную строку или None, если подходящих записей нет.
+def get_state(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("select value from state where key = ?", (key,)).fetchone()
     return row["value"] if row else None
 
 
 def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute(
         "insert into state (key, value) values (?, ?) "
-        "on conflict (key) do update set value = excluded.value", # excluded.value - значение, которое мы пытались вставить через INSERT, но возник конфликт первичного ключа - Вместо создания дубликата мы обновляем существующую запись этим новым значением
+        "on conflict (key) do update set value = excluded.value",
         (key, value),
     )
 
 
+def advance_replay(conn: sqlite3.Connection, report_date: date) -> None:
+    """Отметить дату обработанной. Курсор только растёт: медленный параллельный replay
+    более ранней даты не откатит его назад (даты ISO сравниваются как строки)."""
+    conn.execute(
+        "insert into state (key, value) values ('replay_last_done', ?) "
+        "on conflict (key) do update set value = excluded.value where excluded.value > state.value",
+        (report_date.isoformat(),),
+    )
+
+
 def last_done(conn: sqlite3.Connection) -> date | None:
-    value = get_state(conn, "replay_last_done") # Она определяет последнюю успешно обработанную дату
-    #Replay — последовательное воспроизведение исторических данных, имитирующее ежедневную работу системы мониторинга.
+    value = get_state(conn, "replay_last_done")
     return date.fromisoformat(value) if value else None
 
 
@@ -222,7 +287,7 @@ def backup(conn: sqlite3.Connection, folder: Path) -> Path:
     try:
         conn.backup(target)
     finally:
-        target.close() # Блок finally выполняется независимо от того, успешно завершилось копирование или возникла ошибка
+        target.close()
     return path
 
 
@@ -236,18 +301,27 @@ def reset_replay(conn: sqlite3.Connection, first: date, last: date) -> int:
         conn.execute("delete from state where key = 'replay_last_done'")
         cursor = conn.execute("delete from outbox where report_date between ? and ?",
                               (first.isoformat(), last.isoformat()))
-    return cursor.rowcount #Функция возвращает количество удалённых записей из outbox
+    return cursor.rowcount
+
+
+def run_source() -> str:
+    """Кто запустил: schedule (cron, systemd, Планировщик), dashboard или manual.
+
+    Задаётся переменной PRIME_RUN_SOURCE в строке расписания; без неё запуск считается ручным.
+    """
+    value = (os.environ.get("PRIME_RUN_SOURCE") or "manual").strip().lower()
+    return value if value in ("schedule", "dashboard", "manual", "test") else "manual"
 
 
 def run_started(conn: sqlite3.Connection, command: str, report_date: date | None) -> int:
     with transaction(conn):
         cursor = conn.execute(
-            "insert into runs (command, report_date, started_at, status) values (?, ?, ?, 'running')",
-            (command, report_date.isoformat() if report_date else None, now()),
+            "insert into runs (command, report_date, started_at, status, source) values (?, ?, ?, 'running', ?)",
+            (command, report_date.isoformat() if report_date else None, now(), run_source()),
         )
-    return int(cursor.lastrowid) # озвращает идентификатор только что добавленной строки.
+    return int(cursor.lastrowid)
 
-#Когда программа завершает работу, она обновляет уже созданную запись. Добавляется время окончания, итоговый статус и информация об ошибке, если она произошла.
+
 def run_finished(conn: sqlite3.Connection, run_id: int, status: str, error: str | None = None) -> None:
     with transaction(conn):
         conn.execute(

@@ -18,9 +18,9 @@ from urllib.parse import unquote, urlsplit
 from dotenv import load_dotenv
 from sqlalchemy import Engine, create_engine
 
-ROOT = Path(__file__).resolve().parents[2] #PY_project_RVC
+ROOT = Path(__file__).resolve().parents[2]
 
-#@dataclass — это декоратор, который позволяет автоматически создавать некоторые стандартные методы класса
+
 @dataclass(frozen=True)
 class Rule:
     """Правило поиска аномалий из config.toml."""
@@ -34,7 +34,7 @@ class Rule:
     min_abs: float
     hint: str
 
-#Благодаря этому классу мы можем передавать между функциями один объект settings, а не двадцать отдельных параметров
+
 @dataclass(frozen=True)
 class Settings:
     root: Path
@@ -54,9 +54,10 @@ class Settings:
     baseline_weeks: int
     close_after_days: int
     rules: tuple[Rule, ...]
-    telegram_chat_id: str
-    dsn: str = field(repr=False)#строка подключения и токен не будут отображены
-    telegram_token: str = field(repr=False) #строка подключения и токен не будут отображены
+    telegram_chat_id: str = field(repr=False)
+    dsn: str = field(repr=False)
+    telegram_token: str = field(repr=False)
+    bot_allowed_ids: tuple[str, ...] = field(default=(), repr=False)  # кроме владельца чата
 
     @property
     def telegram_enabled(self) -> bool:
@@ -67,7 +68,7 @@ def _date(value: str) -> date:
     return date.fromisoformat(value)
 
 
-def load_settings(config_path: Path | None = None) -> Settings: #возвращает заполненный объект класса Settings
+def load_settings(config_path: Path | None = None) -> Settings:
     """Прочитать config.toml и .env из корня проекта."""
     load_dotenv(ROOT / ".env")
     path = config_path or Path(os.environ.get("PRIME_CONFIG") or ROOT / "config.toml")
@@ -119,6 +120,8 @@ def load_settings(config_path: Path | None = None) -> Settings: #возвращ�
         telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID") or str(raw["telegram"]["chat_id"]),
         dsn=os.environ.get("PRIME_DSN", ""),
         telegram_token=os.environ.get("TELEGRAM_TOKEN", ""),
+        bot_allowed_ids=tuple(x.strip() for x in os.environ.get("TELEGRAM_ALLOWED_IDS", "").split(",")
+                              if x.strip().isdecimal()),
     )
 
 
@@ -127,7 +130,7 @@ def get_engine(settings: Settings) -> Engine:
     if not settings.dsn:
         raise RuntimeError(
             "Не найдена переменная PRIME_DSN. Скопируйте .env.example в .env "
-            "и впишите строку, которую выдал бот курса по команде /db."
+            "и укажите подключение к тестовой PostgreSQL."
         )
     options = f"-c timezone=UTC -c statement_timeout={settings.statement_timeout_s * 1000}"
     return create_engine(settings.dsn, pool_pre_ping=True, connect_args={"options": options})
@@ -136,13 +139,16 @@ def get_engine(settings: Settings) -> Engine:
 def secrets(settings: Settings) -> list[str]:
     """Значения, которые нельзя показывать: пароль базы и токен бота.
 
-    Журнал в log.py заменяет их на *** в любом сообщении, включая текст исключения. здесь только сбор секретных значений
+    Журнал заменяет их на *** в любом сообщении, включая текст исключения.
     """
     found: list[str] = []
     if settings.dsn:
         password = urlsplit(settings.dsn.replace("postgresql+psycopg", "postgresql", 1)).password
         if password:
             found += [password, unquote(password)]
+    if settings.telegram_chat_id:
+        found.append(settings.telegram_chat_id)
+    found += list(settings.bot_allowed_ids)
     if settings.telegram_token:
         found.append(settings.telegram_token)
     return [s for s in found if len(s) >= 4]
