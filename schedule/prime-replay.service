@@ -1,0 +1,17 @@
+[Unit]
+Description=PRIME daily replay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=prime
+WorkingDirectory=/opt/prime
+ExecStart=/opt/prime/.venv/bin/prime replay
+Environment=MPLBACKEND=Agg
+Environment=PYTHONUTF8=1
+Environment=PRIME_RUN_SOURCE=schedule
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=30min
