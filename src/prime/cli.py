@@ -29,12 +29,12 @@ from prime.source import Loader, calendar
 log = logging.getLogger("prime")
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="prime", description="Мониторинг подписки ПРАЙМ")
+def _parser() -> argparse.ArgumentParser: 
+    parser = argparse.ArgumentParser(prog="prime", description="Мониторинг подписки ПРАЙМ") #Мы создаём объект, который умеет разбирать аргументы командной строки
     parser.add_argument("-v", "--verbose", action="store_true", help="подробный журнал и на экран")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def delivery(p: argparse.ArgumentParser) -> None:
+    def delivery(p: argparse.ArgumentParser) -> None: #Функция delivery() выделена в отдельный блок, чтобы не дублировать одинаковые аргументы для разных команд CLI.
         p.add_argument("--no-send", action="store_true", help="не отправлять в Telegram")
         p.add_argument("--print", dest="print_", action="store_true", help="напечатать отчёт в консоль")
         p.add_argument("--no-external", action="store_true", help="не запрашивать ЦБ и МосБиржу")
@@ -80,8 +80,8 @@ def _run_day(conn, settings: Settings, loader: Loader, report_date: date, mode: 
     send = not getattr(args, "no_send", True) and mode != "backfill"
     if getattr(args, "run_id", None) and mode == "replay":
         store.run_set_date(conn, args.run_id, report_date)
-    sent_keys = pipeline.outbox_keys(conn)
-    result = pipeline.compute(conn, settings, loader, report_date, use_external=not args.no_external,
+    sent_keys = pipeline.outbox_keys(conn) #Получаем ключи сообщений
+    result = pipeline.compute(conn, settings, loader, report_date, use_external=not args.no_external, #Выполняем расчётыs
                               sent_keys=sent_keys, alert_charts=mode != "backfill")
     pipeline.save(conn, result, mode, enqueue=send, telegram_on=settings.telegram_enabled,
                   mark_replay=mode == "replay", crash=getattr(args, "crash", False))
@@ -104,7 +104,7 @@ def cmd_report(conn, settings, loader, args) -> int:
 
 def cmd_replay(conn, settings, loader, args) -> int:
     done = store.last_done(conn)
-    report_date = done + timedelta(days=1) if done else settings.replay_start
+    report_date = done + timedelta(days=1) if done else settings.replay_start #Если ни одной даты ещё не обработано, используется replay_start из настроек
     if report_date > settings.last_report_date:
         log.info("replay: учебная история закончилась (последний отчёт %s), обрабатывать нечего", done)
         print(f"Обрабатывать нечего: последняя дата отчёта {done} уже обработана.")
@@ -135,7 +135,7 @@ def cmd_backfill(conn, settings, loader, args) -> int:
     return 0
 
 
-def cmd_status(conn, settings, loader, args) -> int:
+def cmd_status(conn, settings, loader, args) -> int: #Показывает состояние и историю запусков
     print(f"replay: последний обработанный {store.last_done(conn)}, старт {settings.replay_start}, "
           f"конец {settings.last_report_date}")
     print(f"Telegram: {'настроен' if settings.telegram_enabled else 'не настроен'}")
@@ -164,7 +164,7 @@ def cmd_preview(conn, settings, loader, args) -> int:
     return 0
 
 
-def cmd_verify(conn, settings, loader, args) -> int:
+def cmd_verify(conn, settings, loader, args) -> int: #Сверяет расчёты с исходной базой
     from prime import verify
     from prime.config import get_engine
 
@@ -186,7 +186,7 @@ def cmd_backup(conn, settings, loader, args) -> int:
     return 0
 
 
-def cmd_reset_replay(conn, settings, loader, args) -> int:
+def cmd_reset_replay(conn, settings, loader, args) -> int: #Сбрасывает состояние replay после резервного копирования
     path = store.backup(conn, settings.root / "backups")
     removed = store.reset_replay(conn, settings.replay_start, settings.last_report_date)
     log.info("reset-replay: копия %s, удалено из outbox %d", path.name, removed)
@@ -196,7 +196,7 @@ def cmd_reset_replay(conn, settings, loader, args) -> int:
     return 0
 
 
-def cmd_telegram(conn, settings, loader, args) -> int:
+def cmd_telegram(conn, settings, loader, args) -> int: #Проверяет бота и chat_id
     if not settings.telegram_token:
         print("В .env нет TELEGRAM_TOKEN. Создайте бота у @BotFather командой /newbot.")
         return 1
@@ -223,21 +223,22 @@ COMMANDS = {
 }
 
 
-def main() -> None:
-    args = _parser().parse_args()
-    settings = load_settings()
-    setup_logging(settings.log_file, secrets(settings), verbose=args.verbose)
+def main() -> None: # pyproject.toml prime = "prime.cli:main"приводит к вызову функции main() из cli.py
+    args = _parser().parse_args() # Определяем команду и параметры
+    settings = load_settings() #Загружаем config.toml и .env
+    setup_logging(settings.log_file, secrets(settings), verbose=args.verbose) # Настраиваем журналирование
     log.info("Запуск: prime %s", " ".join(sys.argv[1:]))
     log.info("Настройки: %s", settings)
 
-    conn = store.connect(settings.db_path)
-    loader = Loader(conn, settings)
+    conn = store.connect(settings.db_path) #Подключаемся к SQLite
+    loader = Loader(conn, settings)#Создаём объект загрузчика данных
     report_date = getattr(args, "date", None) or getattr(args, "start", None)
+
     tracked = args.command in ("report", "replay", "backfill")
-    run_id = store.run_started(conn, args.command, report_date) if tracked else None
+    run_id = store.run_started(conn, args.command, report_date) if tracked else None # Затем определяется, нужно ли регистрировать запуск в таблице runs
     args.run_id = run_id
-    try:
-        code = COMMANDS[args.command](conn, settings, loader, args)
+    try: #Выполнение выбранной команды
+        code = COMMANDS[args.command](conn, settings, loader, args) # Если пользователь ввёл replay, то COMMANDS["replay"]
     except pipeline.OutOfHistory as error:
         log.warning("%s", error)
         print(error, file=sys.stderr)

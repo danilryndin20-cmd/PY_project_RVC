@@ -76,38 +76,38 @@ def compute(conn: sqlite3.Connection, settings: Settings, loader: Loader, report
             use_external: bool = True, sent_keys: set[str] | None = None,
             alert_charts: bool = True) -> DayResult:
     check_date(settings, report_date)
-    first, day = window_bounds(settings, report_date)
+    first, day = window_bounds(settings, report_date) #Проверяем дату и определяем период
     loader.ensure_facts(first, day)
-    loader.ensure_tariffs()
+    loader.ensure_tariffs()#Загружаем недостающие данные в SQLite
 
-    w = Window(settings, report_date, read_facts(conn, first, day), read_channels(conn, first, day), read_tariffs(conn))
+    w = Window(settings, report_date, read_facts(conn, first, day), read_channels(conn, first, day), read_tariffs(conn))#Собираем данные для анализа в один объект
     f = w.facts.loc[day]
     log.info("Отчёт на %s: анализируем %s; платежей %d, транзакций %d, сессий %d, отмен %d",
              report_date, day, f["payments_total"], f["tx_count"], f["usage_count"], f["subs_ended"])
 
-    results = quality.run_checks(w, day)
+    results = quality.run_checks(w, day)#Проверяем качество данных
     log.info("Проверки: %s", ", ".join(f"{c.name}={c.status}" for c in results))
     reliable = w.reliable(day)
     week_ok = quality.week_is_reliable(w, day)
 
-    rows = metrics.build(w)
+    rows = metrics.build(w)#Рассчитываем дневные и недельные метрики
     for r in rows:
         r["reliable"] = reliable if r["period"] == "day" else week_ok
     wf = factor.week_abc(w)
-    channels = factor.week_channels(w)
+    channels = factor.week_channels(w)#Объясняем изменение выручки
     log.info("Факторы недели: %s", ", ".join(f"{name}={value:,.0f}" for name, value in wf.steps))
 
     ctx = external.context(conn, settings, day) if use_external else external.ExternalContext(
         enabled=False, errors=["внешние данные не запрашивались (--no-external)"])
 
-    evaluations = anomalies.evaluate_all(w)
+    evaluations = anomalies.evaluate_all(w)#Проверяем правила и создаём тревоги
     log.info("Правила: %s", ", ".join(f"{e.rule.name}={e.status}" for e in evaluations))
     alerts = anomalies.data_alerts(w, results) + anomalies.business_alerts(w, evaluations, ctx)
 
     sent_keys = sent_keys or set()
     new_alerts = [a for a in alerts if a.key not in sent_keys]
-    open_incidents = [a for a in alerts if a.key in sent_keys and a.kind == "business"]
-    summary_text = report.summary(w, rows, results, wf, week_ok, ctx, new_alerts, open_incidents)
+    open_incidents = [a for a in alerts if a.key in sent_keys and a.kind == "business"]#ключ бизнес-тревоги входит дата начала инцидента, а не дата текущего отчёта
+    summary_text = report.summary(w, rows, results, wf, week_ok, ctx, new_alerts, open_incidents)#Формируем краткий отчёт
 
     chart = None
     if week_ok:
@@ -126,19 +126,20 @@ def compute(conn: sqlite3.Connection, settings: Settings, loader: Loader, report
     return DayResult(w, results, rows, evaluations, alerts, week_ok, wf, channels, ctx, summary_text, md, chart,
                      drawn)
 
-
+#На вход поступает подключение к SQLite, на выходе — множество ключей сообщений из таблицы outbox
 def outbox_keys(conn: sqlite3.Connection) -> set[str]:
     return {r["key"] for r in conn.execute("select key from outbox")}
+#Эти ключи впоследствии передаются в compute(), чтобы отличать новые тревоги от продолжающихся инцидентов.
 
-
+#Задача функции — распределить содержимое DayResult по таблицам SQLite
 def save(conn: sqlite3.Connection, result: DayResult, mode: str, *, enqueue: bool, telegram_on: bool,
          mark_replay: bool, crash: bool = False) -> None:
     """Записать результаты дня одной транзакцией."""
     d = result.report_date.isoformat()
     w = result.window
-    with store.transaction(conn):
+    with store.transaction(conn): #Все перечисленные операции происходят внутри одной транзакции.
         for table in ("report_metrics", "report_checks", "report_factors", "report_anomalies", "report_external"):
-            conn.execute(f"delete from {table} where report_date = ?", (d,))
+            conn.execute(f"delete from {table} where report_date = ?", (d,)) #В начале транзакции удаляем предыдущие аналитические результаты за ту же дату
         conn.execute(
             "insert into reports (report_date, day, mode, reliable, text, created_at) values (?, ?, ?, ?, ?, ?) "
             "on conflict (report_date) do update set day = excluded.day, mode = excluded.mode, "
@@ -195,14 +196,14 @@ def save(conn: sqlite3.Connection, result: DayResult, mode: str, *, enqueue: boo
     log.info("Результаты за %s записаны (%s)%s", d, mode, ", отметка replay обновлена" if mark_replay else "")
 
 
-def _f(v) -> float | None:
+def _f(v) -> float | None:#Она преобразует числовые показатели в обычный Python float, а отсутствующие значения — в None
     try:
         return None if v is None or pd.isna(v) else float(v)
     except TypeError:
         return None
 
 
-def send_one(settings: Settings, kind: str, text: str, photo: str | Path | None) -> None:
+def send_one(settings: Settings, kind: str, text: str, photo: str | Path | None) -> None:#Определяет способ отправки одного сообщения
     """Одно сообщение из outbox.
 
     * Тревога с графиком — одной картинкой, текст тревоги в подписи (лимит подписи 1024 символа).
@@ -228,17 +229,17 @@ def send_one(settings: Settings, kind: str, text: str, photo: str | Path | None)
             log.warning("Диаграмма не отправлена: %s", error)
 
 
-def deliver(conn: sqlite3.Connection, settings: Settings) -> tuple[int, int]:
+def deliver(conn: sqlite3.Connection, settings: Settings) -> tuple[int, int]: #Перебирает очередь сообщений
     """Отправить сообщения из outbox. Вернуть (отправлено, осталось)."""
     pending = conn.execute(
         "select * from outbox where status = 'pending' "
         "order by report_date, case kind when 'summary' then 0 when 'data' then 1 else 2 end, created_at"
     ).fetchall()
     if not pending:
-        return 0, 0
+        return 0, 0 #Сколько сообщений отправили и сколько осталось
     if not settings.telegram_enabled:
         log.warning("Telegram не настроен (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID): %d сообщений ждут", len(pending))
-        return 0, len(pending)
+        return 0, len(pending)#Сколько сообщений отправили и сколько осталось
     sent = 0
     for row in pending:
         try:
@@ -247,13 +248,13 @@ def deliver(conn: sqlite3.Connection, settings: Settings) -> tuple[int, int]:
             with store.transaction(conn):
                 conn.execute("update outbox set error = ? where key = ?", (str(error), row["key"]))
             log.warning("Не отправлено %s: %s; повторим при следующем запуске", row["key"], error)
-            return sent, len(pending) - sent
+            return sent, len(pending) - sent #Сколько сообщений отправили и сколько осталось
         with store.transaction(conn):
             conn.execute("update outbox set status = 'sent', sent_at = ?, error = null where key = ?",
                          (store.now(), row["key"]))
         sent += 1
         log.info("Отправлено в Telegram: %s", row["key"])
-    return sent, 0
+    return sent, 0#Сколько сообщений отправили и сколько осталось
 
 
 def write_local(settings: Settings, result: DayResult) -> Path:
