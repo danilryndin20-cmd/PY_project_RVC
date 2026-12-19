@@ -3,18 +3,12 @@
 Изменение выручки на несколько процентов при оси от нуля почти не видно, поэтому
 столбики — это вклады факторов в изменение, а последний столбик — итоговое изменение.
 
-Оформление:
-* цвет несёт только знак: синий — фактор увеличил выручку, красный — уменьшил
-  (пара синий/красный различима и при нарушениях цветовосприятия, в отличие от
-  зелёного/красного); итог — нейтральный серый, это сумма, а не отдельный фактор;
-* знак продублирован подписью над/под столбиком, так что цвет не единственный носитель смысла;
-* заголовок сразу говорит вывод (итог и главный фактор), подзаголовок — периоды и уровни;
-* сетка и оси приглушены, чтобы не спорить с данными; картинка 2× для чёткости на телефоне.
+Цвет и знак показывают направление вклада. Последний столбик — итог.
 """
 
 from __future__ import annotations
 
-import textwrap
+from io import BytesIO
 from pathlib import Path
 
 import matplotlib
@@ -24,10 +18,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 from matplotlib.ticker import FuncFormatter  # noqa: E402
 
-from prime.factor import Waterfall, main_driver  # noqa: E402
+from prime.factor import Waterfall  # noqa: E402
 
-UP, DOWN, TOTAL = "#257de0", "#ec4647", "#4d4d4d"
-INK, INK_2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+UP, DOWN, TOTAL = "#56dac1", "#ff8c80", "#80caff"
+INK, INK_2, GRID, AXIS = "#f3f7fc", "#aec3d6", "#354859", "#547086"
+BG = "#142636"
 
 
 def _money(v: float, sign: bool = True) -> str:
@@ -45,79 +40,51 @@ def _pct(v: float) -> str:
 
 
 def waterfall_figure(wf: Waterfall) -> Figure:
-    total = wf.total_change
-    driver, _ = main_driver(wf)
-    labels = [textwrap.fill(name, 13) for name, _ in wf.steps] + ["Итого"]
-
-    fig, ax = plt.subplots(figsize=(7.2, 4.4), dpi=200)
-    fig.patch.set_facecolor("white")
-
-    # Столбики-вклады: каждый начинается там, где закончился предыдущий.
-    running = 0.0
-    tops = []
-    for i, (_, delta) in enumerate(wf.steps):
-        bottom = running if delta >= 0 else running + delta
-        ax.bar(i, abs(delta), bottom=bottom, color=UP if delta >= 0 else DOWN, width=0.58, zorder=3)
-        tops.append((i, running + delta, delta))
-        # Соединительная линия к следующему столбику — уровень после этого шага.
-        ax.plot([i + 0.29, i + 0.71], [running + delta] * 2, color=AXIS, lw=1, ls=(0, (3, 2)), zorder=2)
-        running += delta
+    """Каскад в рублях, одна шкала для трёх вкладов и общего изменения."""
+    fig, ax = plt.subplots(figsize=(7, 4.2), dpi=160, facecolor=BG)
+    ax.set_position((0.015, 0.15, 0.97, 0.60))
+    ax.set_axis_off()
+    fig.text(.045, .89, "Вклад в изменение выручки, ₽", color=INK, fontsize=19, weight="bold")
+    fig.text(.045, .80, wf.title.removeprefix("Выручка "), color=INK_2, fontsize=14)
+    total = 0
+    levels = [0]
+    bars = []
+    for name, value in wf.steps:
+        bars.append((total, value))
+        total += value
+        levels.append(total)
+    bars.append((0, wf.total_change))
+    span = max(1, max(levels) - min(levels))
+    ax.set_ylim(min(levels) - .29 * span, max(levels) + .3 * span)
     n = len(wf.steps)
-    ax.bar(n, abs(total), bottom=min(0, total), color=TOTAL, width=0.58, zorder=3)
-
-    # Подписи значений: у роста — над концом столбика, у снижения — под ним.
-    span = max([abs(running)] + [abs(t) for _, t, _ in tops] + [abs(d) for _, _, d in tops]) or 1
-    pad = span * 0.03
-    for i, end, delta in tops:
-        y = max(end, end - delta) + pad if delta >= 0 else min(end, end - delta) - pad
-        ax.text(i, y, _money(delta), ha="center", va="bottom" if delta >= 0 else "top",
-                fontsize=10, color=INK, zorder=4)
-    pct = f" ({_pct(total / wf.base)})" if wf.base else ""
-    y = (max(0, total) + pad) if total >= 0 else (min(0, total) - pad)
-    ax.text(n, y, _money(total), ha="center", va="bottom" if total >= 0 else "top",
-            fontsize=10, fontweight="bold", color=INK, zorder=4)
-
-    # Оси: ноль — сплошная линия, остальная сетка — едва заметная.
-    ax.axhline(0, color=AXIS, lw=1, zorder=2)
-    ax.grid(axis="y", color=GRID, lw=0.8, zorder=0)
-    ax.set_axisbelow(True)
-    for side in ("top", "right", "left", "bottom"):  # роль оси играет линия нуля
-        ax.spines[side].set_visible(False)
-    ax.tick_params(axis="y", colors=INK_2, labelsize=9, length=0)
-    ax.tick_params(axis="x", colors=INK, labelsize=10, length=0, pad=6)
-    ax.set_xticks(range(len(labels)), labels)
-    for tick, (name, _) in zip(ax.get_xticklabels(), wf.steps):
-        if name == driver:
-            tick.set_fontweight("bold")  # главный фактор выделен и в подписи
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _money(v)))
-    ymin, ymax = ax.get_ylim()
-    ax.set_ylim(ymin - (ymax - ymin) * 0.10, ymax + (ymax - ymin) * 0.12)
-
-    # Заголовок — вывод, подзаголовок — контекст.
-    word = "выросла" if total > 0 else "снизилась" if total < 0 else "не изменилась"
-    fig.text(0.02, 0.965, f"Выручка за неделю {word}: {_money(total)}{pct}",
-             fontsize=13, fontweight="bold", color=INK, ha="left", va="top")
-    period = wf.title.removeprefix("Выручка ")
-    levels = f"{_money(wf.base, sign=False)} → {_money(wf.current, sign=False)}"
-    fig.text(0.02, 0.905, f"{period}: {levels}. Главный фактор выделен жирным",
-             fontsize=9.5, color=INK_2, ha="left", va="top")
-    fig.text(0.02, 0.02, "Вклад факторов методом цепных подстановок. Синий — увеличил выручку, красный — уменьшил.",
-             fontsize=8, color=INK_2, ha="left", va="bottom")
-    fig.tight_layout(rect=(0, 0.05, 1, 0.86))
+    ax.set_xlim(-.5, n + .5)
+    ax.axhline(0, color=AXIS, lw=1)
+    for i, (base, delta) in enumerate(bars):
+        end = base + delta
+        color = TOTAL if i == n else UP if delta >= 0 else DOWN
+        ax.bar(i, delta, bottom=base, width=.59, color=color, zorder=3)
+        if i < n:
+            ax.plot([i+.29, i+.71], [end, end], color=INK_2, lw=1)
+        ax.annotate(_money(delta).removesuffix(" ₽"), (i, end),
+                    xytext=(0, 5 if delta >= 0 else -5), textcoords="offset points",
+                    ha="center", va="bottom" if delta >= 0 else "top", weight="bold", color=color, fontsize=13)
+        labels = ("Подписки", "Частота", "Ср. чек") if n == 3 else ("Платежи", "Ср. чек")
+        label = "Итого" if i == n else labels[i]
+        ax.text(i, -.10, label, transform=ax.get_xaxis_transform(), ha="center", color=INK, fontsize=14)
     return fig
 
 
 def save_waterfall(wf: Waterfall, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     fig = waterfall_figure(wf)
-    fig.savefig(path, facecolor="white")
+    fig.savefig(path, facecolor=BG)
     plt.close(fig)
     return path
 
 
 # ------------------------------------------------------------- график к тревоге
 
-LINE, BAND, GAP = "#257de0", "#cce3fd", "#f3f3f3"
+LINE, BAND, GAP = "#80caff", "#294760", "#354859"
 
 
 def _metric_formatter(metric: str):
@@ -132,8 +99,8 @@ def alert_figure(evaluations: list, title: str, metric: str, start) -> Figure:
     """Показатель за последние недели на фоне «обычного диапазона» того же правила.
 
     evaluations — результаты правила по дням (anomalies.history): у каждого дня своя
-    медиана того же дня недели и свои границы, поэтому коридор не прямой, а повторяет
-    недельный ритм. Дни с недостоверными данными — серые полосы и разрыв линии:
+    медиана того же дня недели и свои границы, поэтому коридор не прямой: он
+    пересчитывается для каждого дня и расширяется, когда в базе смешаны два уровня. Дни с недостоверными данными — серые полосы и разрыв линии:
     по ним правило не судит. Красные точки — дни, когда правило сработало.
     """
     import math
@@ -148,7 +115,8 @@ def alert_figure(evaluations: list, title: str, metric: str, start) -> Figure:
         lower = [max(0.0, v) if v == v else v for v in lower]  # отрицательное число отмен не бывает
 
     fig, ax = plt.subplots(figsize=(7.2, 3.9), dpi=200)
-    fig.patch.set_facecolor("white")
+    fig.patch.set_facecolor(BG)
+    ax.set_facecolor(BG)
     for e in evaluations:
         if e.status == "skipped" and e.note.startswith("данные дня"):
             ax.axvspan(e.day - timedelta(hours=12), e.day + timedelta(hours=12), color=GAP, lw=0, zorder=0)
@@ -163,35 +131,68 @@ def alert_figure(evaluations: list, title: str, metric: str, start) -> Figure:
                 color=INK_2, ha="right", va="bottom")
     last = evaluations[-1]
     if last.status != "skipped":
-        ax.annotate(_metric_formatter(metric)(last.value, None), (last.day, last.value), xytext=(6, 0),
-                    textcoords="offset points", fontsize=10, fontweight="bold", color=INK, va="center")
+        ax.annotate(_metric_formatter(metric)(last.value, None), (last.day, last.value), xytext=(-9, 0), ha="right",
+                    textcoords="offset points", fontsize=13, fontweight="bold", color=DOWN, va="center",
+                    bbox=dict(facecolor=BG, edgecolor="none", pad=1))
 
     ax.grid(axis="y", color=GRID, lw=0.8, zorder=0)
     ax.set_axisbelow(True)
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
     ax.spines["bottom"].set_color(AXIS)
-    ax.tick_params(axis="y", colors=INK_2, labelsize=9, length=0)
-    ax.tick_params(axis="x", colors=INK_2, labelsize=9)
+    ax.tick_params(axis="y", colors=INK_2, labelsize=11, length=0)
+    ax.tick_params(axis="x", colors=INK_2, labelsize=11)
     ax.yaxis.set_major_formatter(_metric_formatter(metric))
     mondays = [d for d in days if d.weekday() == 0]
     ax.set_xticks(mondays, [f"{d:%d.%m}" for d in mondays])
     ax.set_xlim(days[0] - timedelta(days=1), days[-1] + timedelta(days=3))
     if metric in ("subs_ended", "subs_started"):
         ax.set_ylim(bottom=0)  # счётчики — от нуля; выручку и долю не прижимаем, иначе линия сплющится
-    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=3, frameon=False, fontsize=9,
+    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=3, frameon=False, fontsize=11,
               labelcolor=INK_2, handlelength=1.6)
 
-    fig.text(0.02, 0.965, title, fontsize=13, fontweight="bold", color=INK, ha="left", va="top")
-    fig.text(0.02, 0.895, f"{days[0]:%d.%m}–{days[-1]:%d.%m}. Обычный диапазон — медиана того же дня недели "
-                          "за 4 недели ± порог правила", fontsize=9, color=INK_2, ha="left", va="top")
-    fig.tight_layout(rect=(0, 0, 1, 0.86))
+    fig.text(0.02, 0.965, title, fontsize=16, fontweight="bold", color=INK, ha="left", va="top")
+    fig.text(0.02, .87, f"{days[0]:%d.%m}–{days[-1]:%d.%m} · по дням", fontsize=12, color=INK_2, va="top")
+    fig.tight_layout(rect=(0, 0, 1, .82))
     return fig
 
 
 def save_alert(evaluations: list, title: str, metric: str, start, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     fig = alert_figure(evaluations, title, metric, start)
-    fig.savefig(path, facecolor="white")
+    fig.savefig(path, facecolor=BG)
     plt.close(fig)
     return path
+
+
+def period_image(days, show_new=False):
+    """Одна строка на день UTC. При неполной загрузке не показываем ложных нулей."""
+    fig = Figure(figsize=(7, 1.05 + .56 * len(days)), dpi=155, facecolor=BG)
+    height = fig.get_figheight()
+    positions = (.04, .33, .66, .96)
+
+    def cells(y, fields, colors, size):
+        for ix, (x, field, color) in enumerate(zip(positions, fields, colors)):
+            fig.text(x, 1-y/height, field, fontsize=size, va="center",
+                     ha="right" if ix else "left", color=color, weight="bold")
+
+    cells(.42, ["День", "млн ₽", "Новые" if show_new else "Платежи", "Отмены"], [INK_2]*4, 14)
+    for i, (day, values, ok, fired) in enumerate(days):
+        y = 1.04 + i*.56
+        fig.add_artist(plt.Line2D([.04, .96], [1-(y-.29)/height]*2, color=GRID, lw=1))
+        if not ok:
+            cells(y, [day.strftime("%d.%m"), "", "Нет данных", ""], [DOWN]*4, 15)
+            continue
+        fields = [day.strftime("%d.%m")]
+        for key in ("revenue", "subs_started" if show_new else "payments_ok", "subs_ended"):
+            v = values.get(key)
+            fields.append("—" if v is None else (f"{v/1e6:.2f}".replace(".", ",") if key == "revenue"
+                                                else f"{v:,.0f}".replace(",", " ")))
+        events = " ".join(fired).lower()
+        cells(y, fields, [INK_2, "#ffc076" if "выруч" in events else INK, INK,
+                          DOWN if "отмен" in events else INK], 16)
+    buf = BytesIO()
+    buf.name = "period.png"
+    fig.savefig(buf, format="png", facecolor=BG)
+    buf.seek(0)
+    return buf
